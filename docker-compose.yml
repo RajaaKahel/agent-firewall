@@ -1,0 +1,16 @@
+services:
+  agent-firewall:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - AGENT_FIREWALL_DB=/data/agent_firewall.db
+      # Set a fixed encryption key so provider keys survive restarts
+      - AGENT_FIREWALL_ENCRYPTION_KEY=${AGENT_FIREWALL_ENCRYPTION_KEY:-}
+    volumes:
+      - af-data:/data
+    restart: unless-stopped
+
+volumes:
+  af-data:
+
