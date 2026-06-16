@@ -323,3 +323,90 @@ class TestKillSwitch:
         # Only 1 upstream call should have happened
         assert mock.call_count == 1
 
+
+
+# ─── Gemini Provider Tests ─────────────────────────────────────────────────
+
+def _gemini_response(prompt_tokens=50, completion_tokens=100):
+    return {
+        "candidates": [{
+            "content": {
+                "parts": [{"text": "Hello from Gemini!"}]
+            },
+            "finishReason": "STOP",
+        }],
+        "usageMetadata": {
+            "promptTokenCount": prompt_tokens,
+            "candidatesTokenCount": completion_tokens,
+            "totalTokenCount": prompt_tokens + completion_tokens,
+        },
+        "modelVersion": "gemini-2.5-pro",
+    }
+
+
+@pytest.fixture
+def gemini_agent():
+    return create_agent(
+        name="Gemini Agent",
+        provider="google",
+        provider_api_key="AIza-test-key",
+        model="gemini-2.5-pro",
+        budget_total=1.0,
+        budget_period="forever",
+    )
+
+
+class TestGeminiProvider:
+    def test_gemini_agent_creation(self, client):
+        resp = client.post("/api/agents", json={
+            "name": "Gemini Bot",
+            "provider": "google",
+            "provider_api_key": "AIza-test-123",
+            "model": "gemini-2.5-pro",
+            "budget_total": 5.0,
+        })
+        assert resp.status_code == 201
+        assert resp.json()["provider"] == "google"
+
+    def test_gemini_request_converted(self, client, gemini_agent):
+        mock = MockHTTPClient(_gemini_response())
+        with patch("app.proxy.httpx.AsyncClient", return_value=mock):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {gemini_agent['api_key']}"},
+                json={"model": "gemini-2.5-pro", "messages": [{"role": "user", "content": "hello"}]},
+            )
+        assert resp.status_code == 200
+        assert mock.call_count == 1
+        data = resp.json()
+        assert data["object"] == "chat.completion"
+        assert "Gemini" in data["choices"][0]["message"]["content"]
+
+    def test_gemini_budget_enforcement(self, client, gemini_agent):
+        conn = get_db()
+        conn.execute("UPDATE agents SET budget_spent = 999 WHERE id = ?", (gemini_agent["id"],))
+        conn.commit()
+        conn.close()
+
+        mock = MockHTTPClient()
+        with patch("app.proxy.httpx.AsyncClient", return_value=mock):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {gemini_agent['api_key']}"},
+                json={"model": "gemini-2.5-pro", "messages": [{"role": "user", "content": "test"}]},
+            )
+        assert mock.call_count == 0
+        assert resp.status_code == 429
+
+    def test_gemini_cost_calculation(self):
+        from app.pricing import calculate_cost
+        cost = calculate_cost("gemini-2.5-pro", "google", 1000, 2000)
+        expected = (1000 * 1.25 + 2000 * 5.00) / 1_000_000
+        assert abs(cost - expected) < 0.0001
+
+    def test_gemini_models_listed(self, client):
+        resp = client.get("/v1/models")
+        assert resp.status_code == 200
+        models = resp.json()["data"]
+        model_ids = [m["id"] for m in models]
+        assert any("gemini" in m for m in model_ids)

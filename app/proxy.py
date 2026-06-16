@@ -2,11 +2,12 @@
 FastAPI proxy server with management API.
 
 Intercepts OpenAI-compatible chat completion requests, enforces per-agent
-budget limits, forwards to the upstream provider, and tracks spending.
+budget limits, forwards to the upstream provider (OpenAI, Anthropic, Google),
+and tracks spending.
 """
 
 import json
-import time
+import datetime
 import asyncio
 from pathlib import Path
 from typing import Optional
@@ -14,7 +15,6 @@ from typing import Optional
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Header
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
-from pydantic import BaseModel
 
 from app.database import (
     get_db,
@@ -41,13 +41,14 @@ from app.pricing import calculate_cost
 app = FastAPI(
     title="Agent Firewall",
     description="Hard budget kill-switch for AI agents. Prevents runaway spending in real-time.",
-    version="0.2.0",
+    version="0.3.0",
 )
 
 # Provider API endpoints
 PROVIDER_ENDPOINTS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
+    "google": "https://generativelanguage.googleapis.com/v1beta",
 }
 
 
@@ -136,8 +137,125 @@ def _build_upstream_request(agent: dict, body: dict) -> tuple[str, dict, dict]:
         }
         return url, headers, anthropic_body
 
+    elif provider == "google":
+        return _build_gemini_request(body, provider_key, base_url)
+
     else:
         raise HTTPException(status_code=500, detail=f"Unsupported provider: {provider}")
+
+
+# ─── Gemini Conversion ─────────────────────────────────────────────────────
+
+
+def _build_gemini_request(body: dict, api_key: str, base_url: str) -> tuple[str, dict, dict]:
+    """Convert OpenAI-format request to Gemini API format."""
+    messages = body.get("messages", [])
+    model = body.get("model", "gemini-2.5-pro")
+    temperature = body.get("temperature")
+    max_tokens = body.get("max_tokens")
+
+    # Extract system message
+    system_instruction = None
+    contents = []
+    for msg in messages:
+        if msg.get("role") == "system":
+            system_instruction = {"parts": [{"text": msg.get("content", "")}]}
+        else:
+            role = "user" if msg.get("role") == "user" else "model"
+            part = msg.get("content", "")
+            contents.append({"role": role, "parts": [{"text": part}]})
+
+    gemini_body = {
+        "contents": contents,
+    }
+    if system_instruction:
+        gemini_body["systemInstruction"] = system_instruction
+    if temperature is not None:
+        gemini_body["generationConfig"] = {"temperature": temperature}
+    if max_tokens:
+        gemini_body.setdefault("generationConfig", {})["maxOutputTokens"] = max_tokens
+
+    url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+    headers = {"Content-Type": "application/json"}
+    return url, headers, gemini_body
+
+
+def _convert_gemini_response(raw: str) -> dict:
+    """Convert Gemini API response to OpenAI chat.completion format."""
+    data = json.loads(raw)
+
+    # Extract text content
+    content = ""
+    candidates = data.get("candidates", [])
+    if candidates:
+        for part in candidates[0].get("content", {}).get("parts", []):
+            if part.get("text"):
+                content += part["text"]
+
+    # Extract usage metadata
+    usage = data.get("usageMetadata", {})
+    prompt_tokens = usage.get("promptTokenCount", 0)
+    completion_tokens = usage.get("candidatesTokenCount", 0)
+
+    # Extract model from response
+    model = data.get("modelVersion", "")
+    if not model and candidates:
+        model = candidates[0].get("finishReason", "")
+
+    finish_reason = "stop"
+    if candidates:
+        fr = candidates[0].get("finishReason", "STOP")
+        reason_map = {"STOP": "stop", "MAX_TOKENS": "length", "SAFETY": "content_filter", "RECITATION": "content_filter"}
+        finish_reason = reason_map.get(fr, "stop")
+
+    return {
+        "id": data.get("promptFeedback", {}).get("blockReason", "") or "gemini-completion",
+        "object": "chat.completion",
+        "model": model or "gemini",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": finish_reason,
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+def _convert_gemini_stream_chunk(chunk_str: str) -> str:
+    """Convert a Gemini SSE chunk to OpenAI SSE format."""
+    chunk_str = chunk_str.strip()
+    if not chunk_str:
+        return ""
+
+    try:
+        data = json.loads(chunk_str)
+    except json.JSONDecodeError:
+        return chunk_str  # pass through
+
+    # Extract text
+    text = ""
+    candidates = data.get("candidates", [])
+    if candidates:
+        for part in candidates[0].get("content", {}).get("parts", []):
+            if part.get("text"):
+                text = part["text"]
+
+    if text:
+        delta = {"role": "assistant", "content": text}
+        return f'data: {json.dumps({"choices": [{"delta": delta}]})}'
+
+    # Check for finish
+    if candidates and candidates[0].get("finishReason"):
+        return 'data: {"choices": [{"finish_reason": "stop"}]}\ndata: [DONE]'
+
+    return chunk_str
+
+
+# ─── Response Conversion ────────────────────────────────────────────────────
 
 
 def _convert_anthropic_response(raw: str) -> dict:
@@ -168,6 +286,9 @@ def _convert_anthropic_response(raw: str) -> dict:
     }
 
 
+# ─── Webhook Alerts ─────────────────────────────────────────────────────────
+
+
 async def _fire_webhook_alerts(agent: dict, alerts: list[dict]) -> None:
     """Send webhook notifications for triggered budget alerts."""
     for alert in alerts:
@@ -186,6 +307,9 @@ async def _fire_webhook_alerts(agent: dict, alerts: list[dict]) -> None:
             pass
 
 
+# ─── Streaming ──────────────────────────────────────────────────────────────
+
+
 async def _stream_and_track(
     agent: dict,
     body: dict,
@@ -193,6 +317,8 @@ async def _stream_and_track(
     headers: dict,
 ) -> StreamingResponse:
     """Stream response from provider while tracking token usage."""
+    provider = agent["provider"]
+
     async def stream_generator():
         async with httpx.AsyncClient(timeout=120.0) as client:
             async with client.stream("POST", url, headers=headers, json=body) as response:
@@ -201,35 +327,57 @@ async def _stream_and_track(
                     yield f'data: {json.dumps({"error": error_body.decode("utf-8", errors="replace")})}\n\n'
                     return
 
-                accumulated_content = ""
                 prompt_tokens = 0
                 completion_tokens = 0
 
                 async for chunk in response.aiter_text():
-                    if chunk.startswith("data: "):
-                        data_str = chunk[6:]
-                        if data_str.strip() == "[DONE]":
-                            continue
-                        try:
-                            data = json.loads(data_str)
-                            if "choices" in data and data["choices"]:
-                                delta = data["choices"][0].get("delta", {})
-                                if "content" in delta:
-                                    accumulated_content += delta["content"]
-                                    completion_tokens += len(delta["content"]) // 4
-                            if "usage" in data:
-                                usage = data["usage"]
-                                prompt_tokens = usage.get("prompt_tokens", 0)
-                                completion_tokens = usage.get("completion_tokens", completion_tokens)
-                        except (json.JSONDecodeError, KeyError):
-                            pass
-                    yield chunk
+                    if provider == "google":
+                        # Gemini SSE: chunks are JSON objects prefixed with "data: "
+                        if chunk.startswith("data: "):
+                            json_str = chunk[6:].strip()
+                            if json_str:
+                                converted = _convert_gemini_stream_chunk(json_str)
+                                if converted:
+                                    if not converted.startswith("data: "):
+                                        converted = f"data: {converted}"
+                                    yield converted + "\n\n"
+                        # Track token counts from final chunk
+                        if "usageMetadata" in chunk:
+                            try:
+                                parts = chunk.split("data: ")
+                                if len(parts) > 1:
+                                    d = json.loads(parts[1].strip())
+                                    um = d.get("usageMetadata", {})
+                                    prompt_tokens = um.get("promptTokenCount", 0)
+                                    completion_tokens = um.get("candidatesTokenCount", 0)
+                            except (json.JSONDecodeError, IndexError):
+                                pass
+                    else:
+                        # OpenAI/Anthropic SSE format
+                        if chunk.startswith("data: "):
+                            data_str = chunk[6:]
+                            if data_str.strip() == "[DONE]":
+                                yield chunk
+                                continue
+                            try:
+                                data = json.loads(data_str)
+                                if "choices" in data and data["choices"]:
+                                    delta = data["choices"][0].get("delta", {})
+                                    if "content" in delta:
+                                        completion_tokens += len(delta["content"]) // 4
+                                if "usage" in data:
+                                    usage = data["usage"]
+                                    prompt_tokens = usage.get("prompt_tokens", 0)
+                                    completion_tokens = usage.get("completion_tokens", completion_tokens)
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+                        yield chunk
 
                 # Track usage after stream completes
                 model = body.get("model", agent["model"])
                 if prompt_tokens > 0 or completion_tokens > 0:
-                    cost = calculate_cost(model, agent["provider"], prompt_tokens, completion_tokens)
-                    record_spend(agent["id"], model, agent["provider"], prompt_tokens, completion_tokens, cost)
+                    cost = calculate_cost(model, provider, prompt_tokens, completion_tokens)
+                    record_spend(agent["id"], model, provider, prompt_tokens, completion_tokens, cost)
                     agent["budget_spent"] += cost
                     if agent["budget_total"] > 0 and agent["budget_spent"] >= agent["budget_total"]:
                         set_budget_exceeded(agent["id"])
@@ -272,8 +420,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 return JSONResponse(status_code=response.status_code, content=json.loads(response.text) if response.text else {"error": "Upstream error"})
 
             response_data = response.json()
+
+            # Convert provider-specific format to OpenAI format
             if agent["provider"] == "anthropic":
                 response_data = _convert_anthropic_response(json.dumps(response_data))
+            elif agent["provider"] == "google":
+                response_data = _convert_gemini_response(json.dumps(response_data))
 
             # Track usage
             usage = response_data.get("usage", {})
@@ -333,6 +485,8 @@ async def list_models(authorization: Optional[str] = Header(None)):
             {"id": "gpt-4o", "object": "model", "owned_by": "agent-firewall"},
             {"id": "gpt-4o-mini", "object": "model", "owned_by": "agent-firewall"},
             {"id": "claude-3-5-sonnet-20241022", "object": "model", "owned_by": "agent-firewall"},
+            {"id": "gemini-2.5-pro", "object": "model", "owned_by": "agent-firewall"},
+            {"id": "gemini-2.5-flash", "object": "model", "owned_by": "agent-firewall"},
         ],
     }
 
@@ -352,7 +506,7 @@ async def api_create_agent(request: Request):
 
     if not name or not provider or not provider_api_key:
         raise HTTPException(status_code=400, detail="Missing required fields: name, provider, provider_api_key")
-    if provider not in ("openai", "anthropic"):
+    if provider not in ("openai", "anthropic", "google"):
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     agent = create_agent(name, provider, provider_api_key, model, budget_total, budget_period)
@@ -510,9 +664,6 @@ async def health():
     return {
         "status": "healthy",
         "service": "Agent Firewall",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "dashboard": "/dashboard",
     }
-
-
-

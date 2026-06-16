@@ -79,7 +79,7 @@ class TestAgentCRUD:
 
     def test_create_agent_invalid_provider(self, client):
         resp = client.post("/api/agents", json={
-            "name": "Test", "provider": "google", "provider_api_key": "sk-x",
+            "name": "Test", "provider": "fake-provider", "provider_api_key": "sk-x",
         })
         assert resp.status_code == 400
 

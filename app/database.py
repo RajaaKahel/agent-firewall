@@ -80,7 +80,7 @@ def init_db() -> None:
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             api_key_hash TEXT NOT NULL UNIQUE,
-            provider TEXT NOT NULL CHECK(provider IN ('openai', 'anthropic')),
+            provider TEXT NOT NULL CHECK(provider IN ('openai', 'anthropic', 'google')),
             provider_api_key TEXT NOT NULL,
             model TEXT NOT NULL,
             budget_total REAL NOT NULL DEFAULT 0,
