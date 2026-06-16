@@ -18,7 +18,6 @@ def _get_encryption_key() -> bytes:
     key_hex = os.environ.get(ENCRYPTION_KEY_ENV)
     if key_hex:
         return bytes.fromhex(key_hex)
-    # Generate and persist a random key if none set (warn in logs)
     key = AESGCM.generate_key(bit_length=256)
     print(
         f"WARNING: No {ENCRYPTION_KEY_ENV} set. Generated ephemeral key. "
@@ -107,6 +106,16 @@ def init_db() -> None:
             FOREIGN KEY (agent_id) REFERENCES agents(id)
         );
 
+        CREATE TABLE IF NOT EXISTS alerts (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            threshold_pct INTEGER NOT NULL CHECK(threshold_pct IN (50, 80, 100)),
+            webhook_url TEXT NOT NULL,
+            fired BOOLEAN NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+        );
+
         CREATE INDEX IF NOT EXISTS idx_spend_agent ON spend_events(agent_id);
         CREATE INDEX IF NOT EXISTS idx_spend_time ON spend_events(timestamp);
         """
@@ -125,7 +134,6 @@ def create_agent(
 ) -> dict:
     """Create a new agent with a generated API key. Returns agent dict."""
     agent_id = str(uuid.uuid4())
-    # Generate a random API key for this agent (what the user's agent uses to auth)
     api_key = f"af-{uuid.uuid4().hex[:24]}"
     key_hash = hash_key(api_key)
     encrypted_provider_key = encrypt(provider_api_key)
@@ -141,17 +149,8 @@ def create_agent(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            agent_id,
-            name,
-            key_hash,
-            provider,
-            encrypted_provider_key,
-            model,
-            budget_total,
-            budget_period,
-            resets_at,
-            now,
-            now,
+            agent_id, name, key_hash, provider, encrypted_provider_key,
+            model, budget_total, budget_period, resets_at, now, now,
         ),
     )
     conn.commit()
@@ -160,7 +159,7 @@ def create_agent(
     return {
         "id": agent_id,
         "name": name,
-        "api_key": api_key,  # Return plaintext only once
+        "api_key": api_key,
         "provider": provider,
         "model": model,
         "budget_total": budget_total,
@@ -171,22 +170,17 @@ def create_agent(
 
 
 def lookup_agent(api_key: str) -> Optional[dict]:
-    """Look up an agent by their API key. Returns agent dict or None."""
+    """Look up an agent by their API key (exact hash match)."""
     conn = get_db()
     row = conn.execute("SELECT * FROM agents WHERE api_key_hash = ?", (api_key,)).fetchone()
-    if not row:
-        conn.close()
-        return None
-
-    agent = dict(row)
     conn.close()
-    return agent
+    return dict(row) if row else None
 
 
 def find_agent_by_hash(api_key: str) -> Optional[dict]:
     """Find agent by trying to verify the key against stored hashes."""
     conn = get_db()
-    rows = conn.execute("SELECT * FROM agents WHERE 1=1").fetchall()
+    rows = conn.execute("SELECT * FROM agents").fetchall()
     conn.close()
 
     for row in rows:
@@ -194,6 +188,14 @@ def find_agent_by_hash(api_key: str) -> Optional[dict]:
         if verify_key(api_key, agent["api_key_hash"]):
             return agent
     return None
+
+
+def get_agent_by_id(agent_id: str) -> Optional[dict]:
+    """Get an agent by ID."""
+    conn = get_db()
+    row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
 
 
 def record_spend(
@@ -214,10 +216,7 @@ def record_spend(
         (str(uuid.uuid4()), agent_id, model, provider, prompt_tokens, completion_tokens, cost_usd),
     )
     conn.execute(
-        """
-        UPDATE agents SET budget_spent = budget_spent + ?, updated_at = datetime('now')
-        WHERE id = ?
-        """,
+        "UPDATE agents SET budget_spent = budget_spent + ?, updated_at = datetime('now') WHERE id = ?",
         (cost_usd, agent_id),
     )
     conn.commit()
@@ -235,7 +234,6 @@ def check_and_reset_budget(agent: dict) -> dict:
 
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     if now >= resets_at:
-        # Budget period expired — reset
         conn = get_db()
         new_reset = _compute_reset(agent["budget_period"], now)
         conn.execute(
@@ -250,6 +248,7 @@ def check_and_reset_budget(agent: dict) -> dict:
         agent["budget_spent"] = 0
         agent["budget_resets_at"] = new_reset
         agent["status"] = "active"
+        reset_alerts_for_agent(agent["id"])
 
     return agent
 
@@ -259,7 +258,7 @@ def is_budget_exceeded(agent: dict) -> bool:
     if agent["status"] == "exceeded":
         return True
     if agent["budget_total"] <= 0:
-        return False  # $0 budget means unlimited (no cap)
+        return False
     return agent["budget_spent"] >= agent["budget_total"]
 
 
@@ -288,6 +287,58 @@ def list_agents() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def update_agent_budget(agent_id: str, budget_total: float, budget_period: str = "forever") -> Optional[dict]:
+    """Update an agent's budget. Resets spend when period changes."""
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        return None
+
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    resets_at = _compute_reset(budget_period, now) if budget_period != "forever" else None
+
+    conn = get_db()
+    conn.execute(
+        """
+        UPDATE agents SET budget_total = ?, budget_period = ?, budget_spent = 0,
+            budget_resets_at = ?, status = 'active', updated_at = datetime('now')
+        WHERE id = ?
+        """,
+        (budget_total, budget_period, resets_at, agent_id),
+    )
+    conn.commit()
+    conn.close()
+    return get_agent_by_id(agent_id)
+
+
+def delete_agent(agent_id: str) -> bool:
+    """Delete an agent and all their spend events."""
+    conn = get_db()
+    conn.execute("DELETE FROM spend_events WHERE agent_id = ?", (agent_id,))
+    result = conn.execute("DELETE FROM agents WHERE id = ?", (agent_id,)).rowcount
+    conn.commit()
+    conn.close()
+    return result > 0
+
+
+def rotate_agent_key(agent_id: str) -> Optional[dict]:
+    """Rotate an agent's API key. Old key becomes invalid immediately."""
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        return None
+
+    new_key = f"af-{uuid.uuid4().hex[:24]}"
+    new_hash = hash_key(new_key)
+
+    conn = get_db()
+    conn.execute(
+        "UPDATE agents SET api_key_hash = ?, updated_at = datetime('now') WHERE id = ?",
+        (new_hash, agent_id),
+    )
+    conn.commit()
+    conn.close()
+    return {"id": agent_id, "name": agent["name"], "api_key": new_key}
+
+
 def get_agent_usage(agent_id: str) -> dict:
     """Get usage stats for an agent."""
     conn = get_db()
@@ -309,8 +360,7 @@ def get_agent_usage(agent_id: str) -> dict:
     recent = conn.execute(
         """
         SELECT model, prompt_tokens, completion_tokens, cost_usd, timestamp, provider
-        FROM spend_events WHERE agent_id = ?
-        ORDER BY timestamp DESC LIMIT 20
+        FROM spend_events WHERE agent_id = ? ORDER BY timestamp DESC LIMIT 20
         """,
         (agent_id,),
     ).fetchall()
@@ -322,6 +372,44 @@ def get_agent_usage(agent_id: str) -> dict:
         "total_requests": total_requests,
         "recent_events": [dict(r) for r in recent],
     }
+
+
+def get_spend_events(agent_id: str, limit: int = 100) -> list[dict]:
+    """Get recent spend events for an agent."""
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT id, agent_id, model, prompt_tokens, completion_tokens, cost_usd, timestamp, provider
+        FROM spend_events WHERE agent_id = ? ORDER BY timestamp DESC LIMIT ?
+        """,
+        (agent_id, limit),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_total_spend() -> float:
+    """Get total spend across all agents."""
+    conn = get_db()
+    row = conn.execute("SELECT SUM(cost_usd) as total FROM spend_events").fetchone()
+    conn.close()
+    return (row["total"] or 0) if row else 0
+
+
+def get_daily_spend(days: int = 30) -> list[dict]:
+    """Get daily spend breakdown for the last N days."""
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT date(timestamp) as day, SUM(cost_usd) as total, COUNT(*) as requests
+        FROM spend_events
+        WHERE timestamp >= date('now', '-' || ? || ' days')
+        GROUP BY day ORDER BY day DESC
+        """,
+        (days,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 def _compute_reset(period: str, from_iso: str) -> str:
@@ -338,4 +426,55 @@ def _compute_reset(period: str, from_iso: str) -> str:
         else:
             dt = dt.replace(month=dt.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
     return dt.isoformat()
+
+
+# ─── Webhook Alerts ──────────────────────────────────────────────────────────
+
+
+def create_alert(agent_id: str, threshold_pct: int, webhook_url: str) -> dict:
+    """Create a budget alert for an agent."""
+    alert_id = str(uuid.uuid4())
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO alerts (id, agent_id, threshold_pct, webhook_url) VALUES (?, ?, ?, ?)",
+        (alert_id, agent_id, threshold_pct, webhook_url),
+    )
+    conn.commit()
+    conn.close()
+    return {"id": alert_id, "agent_id": agent_id, "threshold_pct": threshold_pct}
+
+
+def check_budget_alerts(agent: dict) -> list[dict]:
+    """Check which alert thresholds have been crossed. Returns list of alert dicts to fire."""
+    if agent["budget_total"] <= 0:
+        return []
+
+    pct = (agent["budget_spent"] / agent["budget_total"]) * 100
+    triggered = []
+
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM alerts WHERE agent_id = ? AND fired = 0",
+        (agent["id"],),
+    ).fetchall()
+    conn.close()
+
+    for row in rows:
+        alert = dict(row)
+        if pct >= alert["threshold_pct"]:
+            triggered.append(alert)
+            conn = get_db()
+            conn.execute("UPDATE alerts SET fired = 1 WHERE id = ?", (alert["id"],))
+            conn.commit()
+            conn.close()
+
+    return triggered
+
+
+def reset_alerts_for_agent(agent_id: str) -> None:
+    """Reset all alerts for an agent (called when budget resets)."""
+    conn = get_db()
+    conn.execute("UPDATE alerts SET fired = 0 WHERE agent_id = ?", (agent_id,))
+    conn.commit()
+    conn.close()
 

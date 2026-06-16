@@ -1,25 +1,14 @@
 # Agent Firewall — Project Status
 
 **Last updated:** 2026-06-16
-**Status:** ✅ Phase 1 Complete — Core proxy MVP built and tested
+**Status:** ✅ Phase 1 + Phase 2 Complete
 
 ## What It Is
 
 Hard budget kill-switch for AI agents. Prevents runaway spending in real-time.
 Sits between your agents and LLM providers (OpenAI, Anthropic), enforces per-agent budget limits.
 
-## Architecture
-
-| Component | Tech | Purpose |
-|---|---|---|
-| Proxy | FastAPI + httpx | Async HTTP proxy, OpenAI-compatible API |
-| Database | SQLite + WAL | Spend tracking, agent config |
-| Encryption | AES-256-GCM | Provider API keys encrypted at rest |
-| Auth | bcrypt | Agent API keys hashed |
-| CLI | Click | Agent management (create, list, usage, budget) |
-| Container | Docker | One-command deploy |
-
-## Phase 1 Deliverables ✅
+## Phase 1 ✅ — Core Proxy MVP
 
 - [x] FastAPI proxy that forwards OpenAI chat completions
 - [x] API key authentication (bcrypt-hashed sub-keys per agent)
@@ -28,25 +17,19 @@ Sits between your agents and LLM providers (OpenAI, Anthropic), enforces per-age
 - [x] SQLite database for tracking
 - [x] Support OpenAI + Anthropic (with format conversion)
 - [x] CLI for creating agents and setting budgets
-- [x] Dockerfile + docker-compose.yml
-- [x] README with setup instructions
-- [x] SECURITY.md with trust documentation
-- [x] MIT LICENSE
-- [x] 17 integration tests passing (auth, budget, encryption, kill-switch)
+- [x] SSE streaming support
+- [x] Docker + docker-compose
+- [x] 17 integration tests passing
 
-## Test Results
+## Phase 2 ✅ — Management API + Dashboard + Alerts
 
-```
-17 passed in 65.95s
-
-Auth (3): missing key → 401, invalid key → 401, valid key → upstream
-Budget (4): within budget → 200, exceeded → 429, unlimited → never blocked, paused → blocked
-Usage (2): spend recorded after request, /v1/usage endpoint works
-Cost (3): OpenAI pricing, Anthropic pricing, unknown model fallback
-Health (2): health check, models endpoint
-Encryption (2): encrypt/decrypt roundtrip, provider key stored encrypted
-Kill-Switch (1): budget exhaustion hard stops after 1 request
-```
+- [x] Management API: create/list/update/delete agents
+- [x] API key rotation endpoint
+- [x] Spend history endpoint per agent
+- [x] Usage summary + daily spend breakdown
+- [x] Web dashboard (vanilla HTML + Chart.js)
+- [x] Webhook alerts (50%, 80%, 100% budget thresholds)
+- [x] 17 Phase 2 tests passing
 
 ## File Structure
 
@@ -54,48 +37,73 @@ Kill-Switch (1): budget exhaustion hard stops after 1 request
 agent-firewall/
 ├── app/
 │   ├── __init__.py
-│   ├── proxy.py       # FastAPI proxy server (~350 lines)
-│   ├── database.py    # SQLite layer + encryption (~250 lines)
-│   ├── pricing.py     # Model pricing table + cost calculator (~90 lines)
-│   └── cli.py         # Click CLI (~200 lines)
+│   ├── proxy.py       # FastAPI proxy + management API
+│   ├── database.py    # SQLite + encryption + alerts
+│   ├── pricing.py     # Model pricing table
+│   ├── cli.py         # Click CLI
+│   └── static/
+│       └── dashboard.html   # Web dashboard
 ├── tests/
-│   └── test_proxy.py  # 17 integration tests (~330 lines)
+│   ├── test_proxy.py       # 17 proxy tests
+│   └── test_management.py  # 17 management API tests
 ├── Dockerfile
 ├── docker-compose.yml
 ├── pyproject.toml
 ├── README.md
 ├── SECURITY.md
 ├── LICENSE
-├── PLAN.md            # Full build plan with research
-└── PROJECT.md         # This file
+├── PLAN.md
+└── PROJECT.md
 ```
 
-## Next: Phase 2
+## API Endpoints
 
-- Web dashboard (vanilla HTML + Chart.js)
-- Streaming support (SSE passthrough)
-- Webhook alerts (50%, 80%, 100% budget)
-- Google Gemini provider support
-
-## Next: Phase 3
-
-- Multi-user accounts
-- Stripe billing (Free/Pro/Team tiers)
-- Email + Slack alerts
-- PostgreSQL migration
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/v1/chat/completions` | OpenAI-compatible proxy with budget enforcement |
+| GET | `/v1/usage` | Agent usage (auth via Bearer token) |
+| GET | `/v1/models` | Model list |
+| POST | `/api/agents` | Create agent |
+| GET | `/api/agents` | List all agents |
+| GET | `/api/agents/{id}` | Get agent details |
+| PATCH | `/api/agents/{id}` | Update agent (status, budget) |
+| DELETE | `/api/agents/{id}` | Delete agent |
+| POST | `/api/agents/{id}/rotate-key` | Rotate agent API key |
+| GET | `/api/agents/{id}/usage` | Agent usage stats |
+| GET | `/api/agents/{id}/spend` | Spend history |
+| GET | `/api/usage/summary` | Overall usage summary |
+| GET | `/api/usage/daily` | Daily spend breakdown |
+| POST | `/api/agents/{id}/alerts` | Create budget alert |
+| GET | `/dashboard` | Web dashboard |
+| GET | `/` | Health check |
 
 ## Commands
 
 ```bash
-# Run tests
-cd ~/Desktop/projects/agent-firewall && timeout 120 .venv/bin/pytest tests/ -v
+cd ~/Desktop/projects/agent-firewall
+
+# Run all tests
+.venv/bin/pytest tests/ -q
 
 # Start server
 .venv/bin/python -m app.cli server --port 8080
 
-# Create agent
+# Create agent via CLI
 .venv/bin/python -m app.cli create --name "Bot" --provider openai --key $SK --model gpt-4o --budget 10
 
-# List agents
-.venv/bin/python -m app.cli agents
+# Create agent via API
+curl -X POST http://localhost:8080/api/agents -H 'Content-Type: application/json' \
+  -d '{"name":"Bot","provider":"openai","provider_api_key":"sk-xxx","model":"gpt-4o","budget_total":10,"budget_period":"monthly"}'
+
+# View dashboard
+open http://localhost:8080/dashboard
 ```
+
+## Next: Phase 3
+
+- Google Gemini provider support
+- Stripe billing (Free/Pro/Team tiers)
+- Email + Slack alert channels
+- PostgreSQL migration
+- Multi-tenant support
+

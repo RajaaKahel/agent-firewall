@@ -1,5 +1,5 @@
 """
-FastAPI proxy server.
+FastAPI proxy server with management API.
 
 Intercepts OpenAI-compatible chat completion requests, enforces per-agent
 budget limits, forwards to the upstream provider, and tracks spending.
@@ -7,14 +7,17 @@ budget limits, forwards to the upstream provider, and tracks spending.
 
 import json
 import time
+import asyncio
+from pathlib import Path
 from typing import Optional
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Header
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from pydantic import BaseModel
 
 from app.database import (
+    get_db,
     init_db,
     find_agent_by_hash,
     check_and_reset_budget,
@@ -22,13 +25,23 @@ from app.database import (
     set_budget_exceeded,
     record_spend,
     decrypt,
+    get_agent_by_id,
+    create_agent,
+    list_agents,
+    delete_agent,
+    rotate_agent_key,
+    get_spend_events,
+    get_total_spend,
+    get_daily_spend,
+    create_alert,
+    check_budget_alerts,
 )
 from app.pricing import calculate_cost
 
 app = FastAPI(
     title="Agent Firewall",
     description="Hard budget kill-switch for AI agents. Prevents runaway spending in real-time.",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 # Provider API endpoints
@@ -37,36 +50,29 @@ PROVIDER_ENDPOINTS = {
     "anthropic": "https://api.anthropic.com/v1",
 }
 
-# Initialize DB on startup
+
 @app.on_event("startup")
 async def startup():
     init_db()
 
 
 def _extract_api_key(auth: Optional[str]) -> Optional[str]:
-    """Extract Bearer token from Authorization header."""
     if not auth:
         return None
     parts = auth.split(" ")
     if len(parts) == 2 and parts[0].lower() == "bearer":
         return parts[1]
-    # Also support the OpenAI pattern of just the key without "Bearer"
     return auth
 
 
 def _check_budget(agent: dict) -> tuple[bool, dict]:
-    """
-    Check if an agent is within budget.
-    Returns (allowed: bool, response_data: dict).
-    """
     agent = check_and_reset_budget(agent)
 
     if agent["status"] == "paused":
         return False, {
             "error": {
-                "message": f"Agent '{agent['name']}' is paused. Activate it to resume requests.",
+                "message": f"Agent '{agent['name']}' is paused.",
                 "type": "permission_error",
-                "param": None,
                 "code": "agent_paused",
             }
         }
@@ -81,7 +87,6 @@ def _check_budget(agent: dict) -> tuple[bool, dict]:
                     f"({agent['budget_period']} limit)."
                 ),
                 "type": "insufficient_quota",
-                "param": None,
                 "code": "budget_exceeded",
             }
         }
@@ -90,24 +95,16 @@ def _check_budget(agent: dict) -> tuple[bool, dict]:
 
 
 def _build_upstream_request(agent: dict, body: dict) -> tuple[str, dict, dict]:
-    """
-    Build the upstream request based on the provider.
-    Returns (url, headers, request_body).
-    """
     provider = agent["provider"]
     provider_key = decrypt(agent["provider_api_key"])
     base_url = PROVIDER_ENDPOINTS[provider]
 
     if provider == "openai":
         url = f"{base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {provider_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Authorization": f"Bearer {provider_key}", "Content-Type": "application/json"}
         return url, headers, body
 
     elif provider == "anthropic":
-        # Convert OpenAI format to Anthropic format
         messages = body.get("messages", [])
         model = body.get("model", agent["model"])
         max_tokens = body.get("max_tokens") or 4096
@@ -144,7 +141,6 @@ def _build_upstream_request(agent: dict, body: dict) -> tuple[str, dict, dict]:
 
 
 def _convert_anthropic_response(raw: str) -> dict:
-    """Convert Anthropic response to OpenAI-compatible format."""
     data = json.loads(raw)
     content = ""
     for block in data.get("content", []):
@@ -159,16 +155,11 @@ def _convert_anthropic_response(raw: str) -> dict:
         "id": data.get("id", ""),
         "object": "chat.completion",
         "model": data.get("model", ""),
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": content,
-                },
-                "finish_reason": data.get("stop_reason", "stop"),
-            }
-        ],
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": data.get("stop_reason", "stop"),
+        }],
         "usage": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -177,36 +168,22 @@ def _convert_anthropic_response(raw: str) -> dict:
     }
 
 
-def _track_usage(agent: dict, body: dict, response_data: dict) -> None:
-    """Track token usage and cost from the response."""
-    usage = response_data.get("usage", {})
-    prompt_tokens = usage.get("prompt_tokens", 0)
-    completion_tokens = usage.get("completion_tokens", 0)
-
-    if prompt_tokens == 0 and completion_tokens == 0:
-        return
-
-    model = body.get("model", agent["model"])
-    cost = calculate_cost(
-        model=model,
-        provider=agent["provider"],
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-    )
-
-    record_spend(
-        agent_id=agent["id"],
-        model=model,
-        provider=agent["provider"],
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        cost_usd=cost,
-    )
-
-    # Check if this request pushed us over budget
-    agent["budget_spent"] += cost
-    if agent["budget_total"] > 0 and agent["budget_spent"] >= agent["budget_total"]:
-        set_budget_exceeded(agent["id"])
+async def _fire_webhook_alerts(agent: dict, alerts: list[dict]) -> None:
+    """Send webhook notifications for triggered budget alerts."""
+    for alert in alerts:
+        payload = {
+            "agent_id": agent["id"],
+            "agent_name": agent["name"],
+            "alert_type": f"budget_{alert['threshold_pct']}pct",
+            "budget_spent": agent["budget_spent"],
+            "budget_total": agent["budget_total"],
+            "percentage": round((agent["budget_spent"] / agent["budget_total"]) * 100, 1) if agent["budget_total"] > 0 else 0,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(alert["webhook_url"], json=payload)
+        except Exception:
+            pass
 
 
 async def _stream_and_track(
@@ -229,46 +206,30 @@ async def _stream_and_track(
                 completion_tokens = 0
 
                 async for chunk in response.aiter_text():
-                    # Parse SSE chunks for usage data
                     if chunk.startswith("data: "):
                         data_str = chunk[6:]
                         if data_str.strip() == "[DONE]":
                             continue
                         try:
                             data = json.loads(data_str)
-                            # Track completion tokens from streaming
                             if "choices" in data and data["choices"]:
                                 delta = data["choices"][0].get("delta", {})
                                 if "content" in delta:
                                     accumulated_content += delta["content"]
-                                    completion_tokens += len(delta["content"]) // 4  # rough token estimate
-                            # Usage is in the final chunk
+                                    completion_tokens += len(delta["content"]) // 4
                             if "usage" in data:
                                 usage = data["usage"]
                                 prompt_tokens = usage.get("prompt_tokens", 0)
                                 completion_tokens = usage.get("completion_tokens", completion_tokens)
                         except (json.JSONDecodeError, KeyError):
                             pass
-
                     yield chunk
 
                 # Track usage after stream completes
                 model = body.get("model", agent["model"])
                 if prompt_tokens > 0 or completion_tokens > 0:
-                    cost = calculate_cost(
-                        model=model,
-                        provider=agent["provider"],
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                    )
-                    record_spend(
-                        agent_id=agent["id"],
-                        model=model,
-                        provider=agent["provider"],
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        cost_usd=cost,
-                    )
+                    cost = calculate_cost(model, agent["provider"], prompt_tokens, completion_tokens)
+                    record_spend(agent["id"], model, agent["provider"], prompt_tokens, completion_tokens, cost)
                     agent["budget_spent"] += cost
                     if agent["budget_total"] > 0 and agent["budget_spent"] >= agent["budget_total"]:
                         set_budget_exceeded(agent["id"])
@@ -280,144 +241,68 @@ async def _stream_and_track(
     )
 
 
+# ─── Proxy Endpoints ────────────────────────────────────────────────────────
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
-    """
-    OpenAI-compatible chat completions endpoint.
-
-    Authenticates via Bearer token, checks budget, forwards to provider.
-    Returns 429 when budget is exceeded.
-    """
     api_key = _extract_api_key(authorization)
     if not api_key:
-        raise HTTPException(
-            status_code=401,
-            detail={"error": {"message": "Missing API key. Set Authorization: Bearer af-...", "type": "auth_error"}},
-        )
+        raise HTTPException(status_code=401, detail={"error": {"message": "Missing API key.", "type": "auth_error"}})
 
     agent = find_agent_by_hash(api_key)
     if not agent:
-        raise HTTPException(
-            status_code=401,
-            detail={"error": {"message": "Invalid API key.", "type": "auth_error"}},
-        )
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key.", "type": "auth_error"}})
 
-    # Budget check — HARD STOP
     allowed, error_data = _check_budget(agent)
     if not allowed:
         raise HTTPException(status_code=429, detail=error_data.get("error", {}))
 
     body = await request.json()
-
-    # Build upstream request
     url, headers, upstream_body = _build_upstream_request(agent, body)
 
-    # Handle streaming
-    stream = body.get("stream", False)
-
     try:
-        if stream:
+        if body.get("stream", False):
             return await _stream_and_track(agent, upstream_body, url, headers)
 
-        # Non-streaming
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(url, headers=headers, json=upstream_body)
 
             if response.status_code != 200:
-                raw = response.text
-                try:
-                    err_body = json.loads(raw) if raw else {"error": "Upstream error"}
-                except (json.JSONDecodeError, TypeError):
-                    err_body = {"error": "Upstream error"}
-                return JSONResponse(
-                    status_code=response.status_code,
-                    content=err_body,
-                )
+                return JSONResponse(status_code=response.status_code, content=json.loads(response.text) if response.text else {"error": "Upstream error"})
 
             response_data = response.json()
-
-            # Convert Anthropic response to OpenAI format if needed
             if agent["provider"] == "anthropic":
                 response_data = _convert_anthropic_response(json.dumps(response_data))
 
             # Track usage
-            _track_usage(agent, body, response_data)
+            usage = response_data.get("usage", {})
+            pt = usage.get("prompt_tokens", 0)
+            ct = usage.get("completion_tokens", 0)
+            if pt > 0 or ct > 0:
+                model = body.get("model", agent["model"])
+                cost = calculate_cost(model, agent["provider"], pt, ct)
+                record_spend(agent["id"], model, agent["provider"], pt, ct, cost)
+                agent["budget_spent"] += cost
+
+                # Check webhook alerts
+                triggered = check_budget_alerts(agent)
+                if triggered:
+                    await _fire_webhook_alerts(agent, triggered)
+
+                if agent["budget_total"] > 0 and agent["budget_spent"] >= agent["budget_total"]:
+                    set_budget_exceeded(agent["id"])
 
             return JSONResponse(content=response_data)
 
     except httpx.ConnectError:
-        raise HTTPException(
-            status_code=502,
-            detail={"error": {"message": "Cannot connect to upstream provider. Check your provider API key.", "type": "upstream_error"}},
-        )
+        raise HTTPException(status_code=502, detail={"error": {"message": "Cannot connect to upstream provider.", "type": "upstream_error"}})
     except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=504,
-            detail={"error": {"message": "Upstream provider timed out.", "type": "upstream_timeout"}},
-        )
-
-
-@app.post("/v1/completions")
-async def completions(request: Request, authorization: Optional[str] = Header(None)):
-    """
-    Legacy completions endpoint. Proxies to /v1/chat/completions internally.
-    """
-    api_key = _extract_api_key(authorization)
-    if not api_key:
-        raise HTTPException(status_code=401, detail={"error": {"message": "Missing API key."}})
-
-    agent = find_agent_by_hash(api_key)
-    if not agent:
-        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key."}})
-
-    allowed, error_data = _check_budget(agent)
-    if not allowed:
-        raise HTTPException(status_code=429, detail=error_data.get("error", {}))
-
-    body = await request.json()
-    # Convert legacy completions to chat format
-    prompt = body.get("prompt", "")
-    if isinstance(prompt, list):
-        prompt = "\n".join(prompt)
-
-    chat_body = {
-        "model": body.get("model", agent["model"]),
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": body.get("max_tokens") or body.get("max_tokens") or 256,
-        "temperature": body.get("temperature", 1.0),
-        "stream": body.get("stream", False),
-    }
-
-    url, headers, upstream_body = _build_upstream_request(agent, chat_body)
-
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        response = await client.post(url, headers=headers, json=upstream_body)
-        if response.status_code != 200:
-            return JSONResponse(status_code=response.status_code, content=response.text)
-
-        response_data = response.json()
-        if agent["provider"] == "anthropic":
-            response_data = _convert_anthropic_response(json.dumps(response_data))
-
-        _track_usage(agent, chat_body, response_data)
-
-        # Convert back to legacy format
-        choices = response_data.get("choices", [])
-        content = choices[0]["message"]["content"] if choices else ""
-        return JSONResponse(
-            content={
-                "id": response_data.get("id", ""),
-                "object": "text_completion",
-                "model": response_data.get("model", ""),
-                "choices": [{"text": content, "index": 0, "finish_reason": choices[0].get("finish_reason", "stop") if choices else "stop"}],
-                "usage": response_data.get("usage", {}),
-            }
-        )
+        raise HTTPException(status_code=504, detail={"error": {"message": "Upstream provider timed out.", "type": "upstream_timeout"}})
 
 
 @app.get("/v1/usage")
 async def get_usage(authorization: Optional[str] = Header(None)):
-    """Get current usage for an agent."""
     api_key = _extract_api_key(authorization)
     if not api_key:
         raise HTTPException(status_code=401, detail={"error": {"message": "Missing API key."}})
@@ -433,35 +318,201 @@ async def get_usage(authorization: Optional[str] = Header(None)):
         "provider": agent["provider"],
         "model": agent["model"],
         "budget_total": agent["budget_total"],
-        "budget_spent": agent["budget_spent"],
-        "budget_remaining": max(0, agent["budget_total"] - agent["budget_spent"]),
+        "budget_spent": round(agent["budget_spent"], 4),
+        "budget_remaining": round(max(0, agent["budget_total"] - agent["budget_spent"]), 4),
         "budget_period": agent["budget_period"],
-        "budget_resets_at": agent.get("budget_resets_at"),
         "status": agent["status"],
     }
 
 
 @app.get("/v1/models")
 async def list_models(authorization: Optional[str] = Header(None)):
-    """Return a dummy models list for OpenAI SDK compatibility."""
     return {
         "object": "list",
         "data": [
             {"id": "gpt-4o", "object": "model", "owned_by": "agent-firewall"},
             {"id": "gpt-4o-mini", "object": "model", "owned_by": "agent-firewall"},
-            {"id": "claude-sonnet-4-20250514", "object": "model", "owned_by": "agent-firewall"},
             {"id": "claude-3-5-sonnet-20241022", "object": "model", "owned_by": "agent-firewall"},
         ],
     }
 
 
+# ─── Management API ─────────────────────────────────────────────────────────
+
+
+@app.post("/api/agents")
+async def api_create_agent(request: Request):
+    body = await request.json()
+    name = body.get("name")
+    provider = body.get("provider")
+    provider_api_key = body.get("provider_api_key")
+    model = body.get("model", "gpt-4o")
+    budget_total = body.get("budget_total", 0)
+    budget_period = body.get("budget_period", "forever")
+
+    if not name or not provider or not provider_api_key:
+        raise HTTPException(status_code=400, detail="Missing required fields: name, provider, provider_api_key")
+    if provider not in ("openai", "anthropic"):
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+
+    agent = create_agent(name, provider, provider_api_key, model, budget_total, budget_period)
+    return JSONResponse(content=agent, status_code=201)
+
+
+@app.get("/api/agents")
+async def api_list_agents():
+    return JSONResponse(content=list_agents())
+
+
+@app.get("/api/agents/{agent_id}")
+async def api_get_agent(agent_id: str):
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    safe = {k: v for k, v in agent.items() if k not in ("api_key_hash", "provider_api_key")}
+    return JSONResponse(content=safe)
+
+
+@app.patch("/api/agents/{agent_id}")
+async def api_update_agent(agent_id: str, request: Request):
+    body = await request.json()
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    conn = get_db()
+    updates = []
+    params = []
+
+    if "budget_total" in body or "budget_period" in body:
+        from app.database import _compute_reset
+        budget_total = body.get("budget_total", agent["budget_total"])
+        budget_period = body.get("budget_period", agent["budget_period"])
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        resets_at = _compute_reset(budget_period, now) if budget_period != "forever" else None
+        updates.append("budget_total = ?")
+        params.append(budget_total)
+        updates.append("budget_period = ?")
+        params.append(budget_period)
+        updates.append("budget_spent = 0")
+        updates.append("budget_resets_at = ?")
+        params.append(resets_at)
+        updates.append("status = 'active'")
+
+    if "status" in body:
+        updates.append("status = ?")
+        params.append(body["status"])
+
+    if updates:
+        params.append(agent_id)
+        conn.execute(f"UPDATE agents SET {', '.join(updates)}, updated_at = datetime('now') WHERE id = ?", params)
+        conn.commit()
+    conn.close()
+
+    updated = get_agent_by_id(agent_id)
+    safe = {k: v for k, v in updated.items() if k not in ("api_key_hash", "provider_api_key")}
+    return JSONResponse(content=safe)
+
+
+@app.delete("/api/agents/{agent_id}")
+async def api_delete_agent(agent_id: str):
+    ok = delete_agent(agent_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return JSONResponse(content={"status": "deleted"})
+
+
+@app.post("/api/agents/{agent_id}/rotate-key")
+async def api_rotate_key(agent_id: str):
+    result = rotate_agent_key(agent_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return JSONResponse(content=result)
+
+
+@app.get("/api/agents/{agent_id}/usage")
+async def api_get_usage(agent_id: str):
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = check_and_reset_budget(agent)
+    return {
+        "agent_id": agent_id,
+        "agent_name": agent["name"],
+        "budget_total": agent["budget_total"],
+        "budget_spent": round(agent["budget_spent"], 4),
+        "budget_remaining": round(max(0, agent["budget_total"] - agent["budget_spent"]), 4),
+        "budget_period": agent["budget_period"],
+        "status": agent["status"],
+    }
+
+
+@app.get("/api/agents/{agent_id}/spend")
+async def api_get_spend(agent_id: str, limit: int = 100):
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return JSONResponse(content=get_spend_events(agent_id, limit))
+
+
+@app.get("/api/usage/summary")
+async def api_usage_summary():
+    agents = list_agents()
+    daily = get_daily_spend(30)
+    return {
+        "total_spend": round(get_total_spend(), 4),
+        "agents_count": len(agents),
+        "active_agents": sum(1 for a in agents if a["status"] == "active"),
+        "daily_spend": daily,
+    }
+
+
+@app.get("/api/usage/daily")
+async def api_daily_spend(days: int = 30):
+    return JSONResponse(content=get_daily_spend(days))
+
+
+@app.post("/api/agents/{agent_id}/alerts")
+async def api_create_alert(agent_id: str, request: Request):
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    body = await request.json()
+    threshold_pct = body.get("threshold_pct", 100)
+    webhook_url = body.get("webhook_url")
+
+    if threshold_pct not in (50, 80, 100):
+        raise HTTPException(status_code=400, detail="threshold_pct must be 50, 80, or 100")
+    if not webhook_url:
+        raise HTTPException(status_code=400, detail="webhook_url is required")
+
+    alert = create_alert(agent_id, threshold_pct, webhook_url)
+    return JSONResponse(content=alert, status_code=201)
+
+
+# ─── Dashboard ──────────────────────────────────────────────────────────────
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard_page():
+    dashboard_path = Path(__file__).parent / "static" / "dashboard.html"
+    if dashboard_path.exists():
+        return HTMLResponse(content=dashboard_path.read_text())
+    return HTMLResponse("<h1>Agent Firewall</h1><p>Dashboard loading...</p>", status_code=200)
+
+
+# ─── Health ─────────────────────────────────────────────────────────────────
+
+
 @app.get("/")
 async def health():
-    """Health check endpoint."""
     return {
         "status": "healthy",
         "service": "Agent Firewall",
-        "version": "0.1.0",
-        "docs": "https://github.com/RajaaKahel/agent-firewall",
+        "version": "0.2.0",
+        "dashboard": "/dashboard",
     }
+
+
 
