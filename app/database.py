@@ -51,7 +51,8 @@ def decrypt(value: str) -> str:
 
 def hash_key(plaintext: str) -> str:
     """Hash an API key with bcrypt for authentication lookup."""
-    return bcrypt.hashpw(plaintext.encode("utf-8"), bcrypt.gensalt(rounds=int(os.environ.get("BCRYPT_ROUNDS", 12)))).decode("utf-8")
+    rounds = int(os.environ.get("BCRYPT_ROUNDS", 12))
+    return bcrypt.hashpw(plaintext.encode("utf-8"), bcrypt.gensalt(rounds=rounds)).decode("utf-8")
 
 
 def verify_key(plaintext: str, hashed: str) -> bool:
@@ -71,8 +72,50 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
+_AGENTS_TABLE_SQL = """
+        CREATE TABLE agents (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            api_key_hash TEXT NOT NULL UNIQUE,
+            provider TEXT NOT NULL CHECK(provider IN ('openai', 'anthropic', 'google')),
+            provider_api_key TEXT NOT NULL,
+            model TEXT NOT NULL,
+            budget_total REAL NOT NULL DEFAULT 0,
+            budget_spent REAL NOT NULL DEFAULT 0,
+            budget_period TEXT NOT NULL DEFAULT 'forever'
+                CHECK(budget_period IN ('daily', 'weekly', 'monthly', 'forever')),
+            budget_resets_at TEXT,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active', 'paused', 'exceeded')),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+"""
+
+
+def _migrate_agents_table(conn: sqlite3.Connection) -> None:
+    """Migrate agents table if it has old provider constraint (missing 'google')."""
+    # Clean up any stale agents_old from interrupted migrations
+    conn.execute("DROP TABLE IF EXISTS agents_old")
+    cursor = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='agents'")
+    row = cursor.fetchone()
+    if not row:
+        return
+    sql = row[0]
+    if "'google'" in sql:
+        return  # Already has google
+    # Migrate: recreate table with new constraint
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("ALTER TABLE agents RENAME TO agents_old")
+    conn.executescript(_AGENTS_TABLE_SQL)
+    conn.execute("INSERT INTO agents SELECT * FROM agents_old")
+    conn.execute("DROP TABLE agents_old")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.commit()
+
+
 def init_db() -> None:
-    """Create tables if they don't exist."""
+    """Create tables if they don't exist, and migrate if needed."""
     conn = get_db()
     conn.executescript(
         """
@@ -120,6 +163,8 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_spend_time ON spend_events(timestamp);
         """
     )
+    # Migrate existing tables that may have old constraints
+    _migrate_agents_table(conn)
     conn.commit()
     conn.close()
 
@@ -477,4 +522,3 @@ def reset_alerts_for_agent(agent_id: str) -> None:
     conn.execute("UPDATE alerts SET fired = 0 WHERE agent_id = ?", (agent_id,))
     conn.commit()
     conn.close()
-
