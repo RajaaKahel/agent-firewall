@@ -1,6 +1,7 @@
 """Management API tests for Phase 2."""
 
 import os
+os.environ.setdefault("BCRYPT_ROUNDS", "4")
 import sys
 from unittest.mock import patch
 

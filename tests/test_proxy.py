@@ -6,6 +6,7 @@ Uses mocked upstream provider — no real API keys needed.
 """
 
 import os
+os.environ.setdefault("BCRYPT_ROUNDS", "4")
 import sys
 from unittest.mock import patch, AsyncMock, MagicMock
 

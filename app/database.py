@@ -51,7 +51,7 @@ def decrypt(value: str) -> str:
 
 def hash_key(plaintext: str) -> str:
     """Hash an API key with bcrypt for authentication lookup."""
-    return bcrypt.hashpw(plaintext.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
+    return bcrypt.hashpw(plaintext.encode("utf-8"), bcrypt.gensalt(rounds=int(os.environ.get("BCRYPT_ROUNDS", 12)))).decode("utf-8")
 
 
 def verify_key(plaintext: str, hashed: str) -> bool:
