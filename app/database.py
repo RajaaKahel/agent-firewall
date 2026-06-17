@@ -4,13 +4,23 @@ import sqlite3
 import os
 import uuid
 import datetime
+import hashlib
+import secrets
+import hmac
 from typing import Optional
 
 import bcrypt
+import jwt
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-DB_PATH = os.environ.get("AGENT_FIREWALL_DB", "agent_firewall.db")
+DB_PATH = "agent_firewall.db"  # Default; overridden by env var at runtime
 ENCRYPTION_KEY_ENV = "AGENT_FIREWALL_ENCRYPTION_KEY"
+JWT_SECRET_ENV = "AGENT_FIREWALL_JWT_SECRET"
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRY_HOURS = 168  # 1 week
+
+
+# ─── Encryption ────────────────────────────────────────────────────────────
 
 
 def _get_encryption_key() -> bytes:
@@ -24,6 +34,25 @@ def _get_encryption_key() -> bytes:
         "Provider keys will NOT survive restarts. Set this env var for production."
     )
     return key
+
+
+_JWT_SECRET_CACHE: str | None = None
+
+
+def _get_jwt_secret() -> str:
+    """Get or generate a JWT secret from environment."""
+    global _JWT_SECRET_CACHE
+    if _JWT_SECRET_CACHE:
+        return _JWT_SECRET_CACHE
+    secret = os.environ.get(JWT_SECRET_ENV)
+    if not secret:
+        secret = secrets.token_hex(32)
+        print(
+            f"WARNING: No {JWT_SECRET_ENV} set. Generated ephemeral JWT secret. "
+            "Tokens will NOT survive restarts. Set this env var for production."
+        )
+    _JWT_SECRET_CACHE = secret
+    return secret
 
 
 def encrypt(value: str) -> str:
@@ -63,18 +92,65 @@ def verify_key(plaintext: str, hashed: str) -> bool:
         return False
 
 
+def hash_password(plaintext: str) -> str:
+    """Hash a user password with bcrypt."""
+    rounds = int(os.environ.get("BCRYPT_ROUNDS", 12))
+    return bcrypt.hashpw(plaintext.encode("utf-8"), bcrypt.gensalt(rounds=rounds)).decode("utf-8")
+
+
+def verify_password(plaintext: str, hashed: str) -> bool:
+    """Verify a plaintext password against a bcrypt hash."""
+    try:
+        return bcrypt.checkpw(plaintext.encode("utf-8"), hashed.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+# ─── JWT ────────────────────────────────────────────────────────────────────
+
+
+def create_jwt(user_id: str, email: str) -> str:
+    """Create a JWT token for a user."""
+    secret = _get_jwt_secret()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    payload = {
+        "user_id": user_id,
+        "email": email,
+        "iat": now,
+        "exp": now + datetime.timedelta(hours=JWT_EXPIRY_HOURS),
+    }
+    return jwt.encode(payload, secret, algorithm=JWT_ALGORITHM)
+
+
+def decode_jwt(token: str) -> Optional[dict]:
+    """Decode and validate a JWT token. Returns payload or None."""
+    try:
+        secret = _get_jwt_secret()
+        return jwt.decode(token, secret, algorithms=[JWT_ALGORITHM])
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+        return None
+
+
+# ─── DB Connection ─────────────────────────────────────────────────────────
+
+
 def get_db() -> sqlite3.Connection:
     """Get a database connection with WAL mode for concurrent reads."""
-    conn = sqlite3.connect(DB_PATH)
+    db_path = os.environ.get("AGENT_FIREWALL_DB", DB_PATH)
+    conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     return conn
 
 
+# ─── Schema Definitions ────────────────────────────────────────────────────
+
+
 _AGENTS_TABLE_SQL = """
         CREATE TABLE agents (
             id TEXT PRIMARY KEY,
+            owner_id TEXT,
             name TEXT NOT NULL,
             api_key_hash TEXT NOT NULL UNIQUE,
             provider TEXT NOT NULL CHECK(provider IN ('openai', 'anthropic', 'google')),
@@ -87,57 +163,28 @@ _AGENTS_TABLE_SQL = """
             budget_resets_at TEXT,
             status TEXT NOT NULL DEFAULT 'active'
                 CHECK(status IN ('active', 'paused', 'exceeded')),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE SET NULL
+        )
+"""
+
+_USERS_TABLE_SQL = """
+        CREATE TABLE users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            plan TEXT NOT NULL DEFAULT 'free'
+                CHECK(plan IN ('free', 'pro', 'team')),
+            stripe_customer_id TEXT,
+            stripe_subscription_id TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         )
 """
 
-
-def _migrate_agents_table(conn: sqlite3.Connection) -> None:
-    """Migrate agents table if it has old provider constraint (missing 'google')."""
-    # Clean up any stale agents_old from interrupted migrations
-    conn.execute("DROP TABLE IF EXISTS agents_old")
-    cursor = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='agents'")
-    row = cursor.fetchone()
-    if not row:
-        return
-    sql = row[0]
-    if "'google'" in sql:
-        return  # Already has google
-    # Migrate: recreate table with new constraint
-    conn.execute("PRAGMA foreign_keys=OFF")
-    conn.execute("ALTER TABLE agents RENAME TO agents_old")
-    conn.executescript(_AGENTS_TABLE_SQL)
-    conn.execute("INSERT INTO agents SELECT * FROM agents_old")
-    conn.execute("DROP TABLE agents_old")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.commit()
-
-
-def init_db() -> None:
-    """Create tables if they don't exist, and migrate if needed."""
-    conn = get_db()
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS agents (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            api_key_hash TEXT NOT NULL UNIQUE,
-            provider TEXT NOT NULL CHECK(provider IN ('openai', 'anthropic', 'google')),
-            provider_api_key TEXT NOT NULL,
-            model TEXT NOT NULL,
-            budget_total REAL NOT NULL DEFAULT 0,
-            budget_spent REAL NOT NULL DEFAULT 0,
-            budget_period TEXT NOT NULL DEFAULT 'forever'
-                CHECK(budget_period IN ('daily', 'weekly', 'monthly', 'forever')),
-            budget_resets_at TEXT,
-            status TEXT NOT NULL DEFAULT 'active'
-                CHECK(status IN ('active', 'paused', 'exceeded')),
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS spend_events (
+_SPEND_EVENTS_TABLE_SQL = """
+        CREATE TABLE spend_events (
             id TEXT PRIMARY KEY,
             agent_id TEXT NOT NULL,
             model TEXT NOT NULL,
@@ -147,26 +194,259 @@ def init_db() -> None:
             timestamp TEXT NOT NULL DEFAULT (datetime('now')),
             provider TEXT NOT NULL,
             FOREIGN KEY (agent_id) REFERENCES agents(id)
-        );
+        )
+"""
 
-        CREATE TABLE IF NOT EXISTS alerts (
+_ALERTS_TABLE_SQL = """
+        CREATE TABLE alerts (
             id TEXT PRIMARY KEY,
             agent_id TEXT NOT NULL,
             threshold_pct INTEGER NOT NULL CHECK(threshold_pct IN (50, 80, 100)),
-            webhook_url TEXT NOT NULL,
+            channel TEXT NOT NULL DEFAULT 'webhook'
+                CHECK(channel IN ('webhook', 'email', 'slack')),
+            channel_config TEXT NOT NULL DEFAULT '{}',
+            webhook_url TEXT,
             fired BOOLEAN NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
-        );
+        )
+"""
 
-        CREATE INDEX IF NOT EXISTS idx_spend_agent ON spend_events(agent_id);
-        CREATE INDEX IF NOT EXISTS idx_spend_time ON spend_events(timestamp);
-        """
-    )
-    # Migrate existing tables that may have old constraints
-    _migrate_agents_table(conn)
+
+# ─── Migration ─────────────────────────────────────────────────────────────
+
+
+def _migrate_db(conn: sqlite3.Connection) -> None:
+    """Run all needed migrations on the database."""
+    tables = {row["name"] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
+
+    # Migration 1: Create users table (new in Phase 3)
+    if "users" not in tables:
+        conn.executescript(_USERS_TABLE_SQL)
+
+    # Migration 2: Add owner_id to agents table
+    if "agents" in tables:
+        cursor = conn.execute(
+            "PRAGMA table_info(agents)"
+        )
+        cols = {row["name"] for row in cursor.fetchall()}
+        if "owner_id" not in cols:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("ALTER TABLE agents RENAME TO agents_old")
+            conn.executescript(_AGENTS_TABLE_SQL)
+            # Copy old data
+            conn.execute("""
+                INSERT INTO agents (id, name, api_key_hash, provider, provider_api_key,
+                    model, budget_total, budget_spent, budget_period, budget_resets_at,
+                    status, created_at, updated_at)
+                SELECT id, name, api_key_hash, provider, provider_api_key,
+                    model, budget_total, budget_spent, budget_period, budget_resets_at,
+                    status, created_at, updated_at
+                FROM agents_old
+            """)
+            conn.execute("DROP TABLE agents_old")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.commit()
+
+    # Migration 3: Update agents provider constraint if missing 'google'
+    if "agents" in tables:
+        cursor = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='agents'"
+        )
+        row = cursor.fetchone()
+        if row and "'google'" not in (row[0] or ""):
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("ALTER TABLE agents RENAME TO agents_old")
+            conn.executescript(_AGENTS_TABLE_SQL)
+            conn.execute("INSERT INTO agents SELECT * FROM agents_old")
+            conn.execute("DROP TABLE agents_old")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.commit()
+
+    # Migration 4: Add channel fields to alerts table
+    if "alerts" in tables:
+        cursor = conn.execute(
+            "PRAGMA table_info(alerts)"
+        )
+        cols = {row["name"] for row in cursor.fetchall()}
+        if "channel" not in cols:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("ALTER TABLE alerts RENAME TO alerts_old")
+            conn.executescript(_ALERTS_TABLE_SQL)
+            conn.execute("""
+                INSERT INTO alerts (id, agent_id, threshold_pct, channel, channel_config,
+                    webhook_url, fired, created_at)
+                SELECT id, agent_id, threshold_pct, 'webhook', '{}',
+                    webhook_url, fired, created_at
+                FROM alerts_old
+            """)
+            conn.execute("DROP TABLE alerts_old")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.commit()
+
+
+def init_db() -> None:
+    """Create tables if they don't exist, and migrate if needed."""
+    conn = get_db()
+
+    # Create all tables if not exist
+    for sql in [_USERS_TABLE_SQL, _AGENTS_TABLE_SQL, _SPEND_EVENTS_TABLE_SQL, _ALERTS_TABLE_SQL]:
+        safe_sql = sql.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS', 1)
+        conn.executescript(safe_sql)
+
+    # Create indexes
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_spend_agent ON spend_events(agent_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_spend_time ON spend_events(timestamp)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_owner ON agents(owner_id)")
+
+    # Run migrations for existing databases
+    _migrate_db(conn)
+
     conn.commit()
     conn.close()
+
+
+# ─── User CRUD ─────────────────────────────────────────────────────────────
+
+
+def create_user(email: str, password: str) -> Optional[dict]:
+    """Create a new user. Returns user dict or None if email exists."""
+    conn = get_db()
+    existing = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+    if existing:
+        conn.close()
+        return None
+
+    user_id = str(uuid.uuid4())
+    pw_hash = hash_password(password)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    conn.execute(
+        "INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        (user_id, email, pw_hash, now, now),
+    )
+    conn.commit()
+    conn.close()
+
+    return {
+        "id": user_id,
+        "email": email,
+        "plan": "free",
+        "created_at": now,
+    }
+
+
+def authenticate_user(email: str, password: str) -> Optional[dict]:
+    """Authenticate user by email/password. Returns user dict + JWT or None."""
+    conn = get_db()
+    row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    conn.close()
+
+    if not row:
+        return None
+
+    user = dict(row)
+    if not verify_password(password, user["password_hash"]):
+        return None
+
+    token = create_jwt(user["id"], user["email"])
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "plan": user["plan"],
+        "token": token,
+    }
+
+
+def get_user_by_id(user_id: str) -> Optional[dict]:
+    """Get user by ID (without password_hash)."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT id, email, plan, stripe_customer_id, stripe_subscription_id, created_at, updated_at "
+        "FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_user_by_email(email: str) -> Optional[dict]:
+    """Get user by email."""
+    conn = get_db()
+    row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def update_user_plan(user_id: str, plan: str) -> Optional[dict]:
+    """Update user's subscription plan."""
+    if plan not in ("free", "pro", "team"):
+        return None
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET plan = ?, updated_at = datetime('now') WHERE id = ?",
+        (plan, user_id),
+    )
+    conn.commit()
+    result = get_user_by_id(user_id)
+    conn.close()
+    return result
+
+
+def update_stripe_customer(user_id: str, customer_id: str, subscription_id: str) -> Optional[dict]:
+    """Link Stripe customer/subscription to user."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET stripe_customer_id = ?, stripe_subscription_id = ?, updated_at = datetime('now') WHERE id = ?",
+        (customer_id, subscription_id, user_id),
+    )
+    conn.commit()
+    conn.close()
+    return get_user_by_id(user_id)
+
+
+def get_user_agent_count(user_id: str) -> int:
+    """Count agents owned by a user."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT COUNT(*) as cnt FROM agents WHERE owner_id = ?",
+        (user_id,),
+    ).fetchone()
+    conn.close()
+    return row["cnt"]
+
+
+# ─── Plan Limits ───────────────────────────────────────────────────────────
+
+
+PLAN_LIMITS = {
+    "free": {"max_agents": 3, "max_budget_per_agent": 10.0, "alerts": ["email_100"]},
+    "pro": {"max_agents": 20, "max_budget_per_agent": 0, "alerts": ["email_100", "webhook", "email_50", "email_80"]},
+    "team": {"max_agents": 0, "max_budget_per_agent": 0, "alerts": ["email_100", "webhook", "slack", "email_50", "email_80"]},
+}
+
+
+def check_plan_limits(user: dict, budget_total: float = 0) -> tuple[bool, Optional[str]]:
+    """Check if creating/updating an agent would violate plan limits.
+    Returns (allowed, error_message)."""
+    plan = user.get("plan", "free")
+    limits = PLAN_LIMITS.get(plan, PLAN_LIMITS["free"])
+
+    agent_count = get_user_agent_count(user["id"])
+    max_agents = limits["max_agents"]
+    if max_agents > 0 and agent_count >= max_agents:
+        return False, f"Plan '{plan}' allows maximum {max_agents} agents. Upgrade to create more."
+
+    max_budget = limits["max_budget_per_agent"]
+    if max_budget > 0 and budget_total > max_budget:
+        return False, f"Plan '{plan}' allows maximum ${max_budget}/agent budget. Upgrade for custom limits."
+
+    return True, None
+
+
+# ─── Agent CRUD (with owner_id support) ────────────────────────────────────
 
 
 def create_agent(
@@ -176,6 +456,7 @@ def create_agent(
     model: str,
     budget_total: float = 0,
     budget_period: str = "forever",
+    owner_id: Optional[str] = None,
 ) -> dict:
     """Create a new agent with a generated API key. Returns agent dict."""
     agent_id = str(uuid.uuid4())
@@ -189,12 +470,12 @@ def create_agent(
     conn = get_db()
     conn.execute(
         """
-        INSERT INTO agents (id, name, api_key_hash, provider, provider_api_key,
+        INSERT INTO agents (id, owner_id, name, api_key_hash, provider, provider_api_key,
                            model, budget_total, budget_period, budget_resets_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            agent_id, name, key_hash, provider, encrypted_provider_key,
+            agent_id, owner_id, name, key_hash, provider, encrypted_provider_key,
             model, budget_total, budget_period, resets_at, now, now,
         ),
     )
@@ -203,6 +484,7 @@ def create_agent(
 
     return {
         "id": agent_id,
+        "owner_id": owner_id,
         "name": name,
         "api_key": api_key,
         "provider": provider,
@@ -239,6 +521,17 @@ def get_agent_by_id(agent_id: str) -> Optional[dict]:
     """Get an agent by ID."""
     conn = get_db()
     row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_agent_by_id_and_owner(agent_id: str, owner_id: str) -> Optional[dict]:
+    """Get an agent by ID, scoped to owner."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT * FROM agents WHERE id = ? AND owner_id = ?",
+        (agent_id, owner_id),
+    ).fetchone()
     conn.close()
     return dict(row) if row else None
 
@@ -318,16 +611,26 @@ def set_budget_exceeded(agent_id: str) -> None:
     conn.close()
 
 
-def list_agents() -> list[dict]:
-    """List all agents (without sensitive fields)."""
+def list_agents(owner_id: Optional[str] = None) -> list[dict]:
+    """List all agents (without sensitive fields). Optionally scoped to owner."""
     conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT id, name, provider, model, budget_total, budget_spent, budget_period,
-               budget_resets_at, status, created_at, updated_at
-        FROM agents ORDER BY created_at DESC
-        """
-    ).fetchall()
+    if owner_id:
+        rows = conn.execute(
+            """
+            SELECT id, owner_id, name, provider, model, budget_total, budget_spent, budget_period,
+                   budget_resets_at, status, created_at, updated_at
+            FROM agents WHERE owner_id = ? ORDER BY created_at DESC
+            """,
+            (owner_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, owner_id, name, provider, model, budget_total, budget_spent, budget_period,
+                   budget_resets_at, status, created_at, updated_at
+            FROM agents ORDER BY created_at DESC
+            """
+        ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -433,26 +736,45 @@ def get_spend_events(agent_id: str, limit: int = 100) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def get_total_spend() -> float:
-    """Get total spend across all agents."""
+def get_total_spend(owner_id: Optional[str] = None) -> float:
+    """Get total spend across all agents, optionally scoped to owner."""
     conn = get_db()
-    row = conn.execute("SELECT SUM(cost_usd) as total FROM spend_events").fetchone()
+    if owner_id:
+        row = conn.execute(
+            "SELECT SUM(se.cost_usd) as total FROM spend_events se "
+            "JOIN agents a ON se.agent_id = a.id WHERE a.owner_id = ?",
+            (owner_id,),
+        ).fetchone()
+    else:
+        row = conn.execute("SELECT SUM(cost_usd) as total FROM spend_events").fetchone()
     conn.close()
     return (row["total"] or 0) if row else 0
 
 
-def get_daily_spend(days: int = 30) -> list[dict]:
-    """Get daily spend breakdown for the last N days."""
+def get_daily_spend(days: int = 30, owner_id: Optional[str] = None) -> list[dict]:
+    """Get daily spend breakdown for the last N days, optionally scoped to owner."""
     conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT date(timestamp) as day, SUM(cost_usd) as total, COUNT(*) as requests
-        FROM spend_events
-        WHERE timestamp >= date('now', '-' || ? || ' days')
-        GROUP BY day ORDER BY day DESC
-        """,
-        (days,),
-    ).fetchall()
+    if owner_id:
+        rows = conn.execute(
+            """
+            SELECT date(se.timestamp) as day, SUM(se.cost_usd) as total, COUNT(*) as requests
+            FROM spend_events se
+            JOIN agents a ON se.agent_id = a.id
+            WHERE a.owner_id = ? AND se.timestamp >= date('now', '-' || ? || ' days')
+            GROUP BY day ORDER BY day DESC
+            """,
+            (owner_id, days),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT date(timestamp) as day, SUM(cost_usd) as total, COUNT(*) as requests
+            FROM spend_events
+            WHERE timestamp >= date('now', '-' || ? || ' days')
+            GROUP BY day ORDER BY day DESC
+            """,
+            (days,),
+        ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -473,20 +795,27 @@ def _compute_reset(period: str, from_iso: str) -> str:
     return dt.isoformat()
 
 
-# ─── Webhook Alerts ──────────────────────────────────────────────────────────
+# ─── Webhook / Email / Slack Alerts ────────────────────────────────────────
 
 
-def create_alert(agent_id: str, threshold_pct: int, webhook_url: str) -> dict:
+def create_alert(
+    agent_id: str,
+    threshold_pct: int,
+    channel: str = "webhook",
+    channel_config: str = "{}",
+    webhook_url: Optional[str] = None,
+) -> dict:
     """Create a budget alert for an agent."""
     alert_id = str(uuid.uuid4())
     conn = get_db()
     conn.execute(
-        "INSERT INTO alerts (id, agent_id, threshold_pct, webhook_url) VALUES (?, ?, ?, ?)",
-        (alert_id, agent_id, threshold_pct, webhook_url),
+        "INSERT INTO alerts (id, agent_id, threshold_pct, channel, channel_config, webhook_url) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (alert_id, agent_id, threshold_pct, channel, channel_config, webhook_url),
     )
     conn.commit()
     conn.close()
-    return {"id": alert_id, "agent_id": agent_id, "threshold_pct": threshold_pct}
+    return {"id": alert_id, "agent_id": agent_id, "threshold_pct": threshold_pct, "channel": channel}
 
 
 def check_budget_alerts(agent: dict) -> list[dict]:

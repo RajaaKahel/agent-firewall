@@ -4,16 +4,20 @@ FastAPI proxy server with management API.
 Intercepts OpenAI-compatible chat completion requests, enforces per-agent
 budget limits, forwards to the upstream provider (OpenAI, Anthropic, Google),
 and tracks spending.
+
+Phase 3: Multi-user auth (JWT), Stripe billing, email/Slack alerts.
 """
 
 import json
 import datetime
 import asyncio
+import os
 from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, Request, HTTPException, Header
+import stripe as stripe_lib
+from fastapi import FastAPI, Request, HTTPException, Header, Depends
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 
 from app.database import (
@@ -26,6 +30,7 @@ from app.database import (
     record_spend,
     decrypt,
     get_agent_by_id,
+    get_agent_by_id_and_owner,
     create_agent,
     list_agents,
     delete_agent,
@@ -35,14 +40,35 @@ from app.database import (
     get_daily_spend,
     create_alert,
     check_budget_alerts,
+    check_plan_limits,
+    # User/auth
+    create_user,
+    authenticate_user,
+    get_user_by_id,
+    decode_jwt,
+    create_jwt,
+    # Stripe
+    update_user_plan,
+    update_stripe_customer,
+    get_user_by_email,
 )
 from app.pricing import calculate_cost
+from app.alerts import dispatch_alerts
 
 app = FastAPI(
     title="Agent Firewall",
     description="Hard budget kill-switch for AI agents. Prevents runaway spending in real-time.",
-    version="0.3.0",
+    version="0.4.0",
 )
+
+# Stripe config
+stripe_lib.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+STRIPE_PRICES = {
+    "free": None,
+    "pro": os.environ.get("STRIPE_PRO_PRICE_ID", ""),
+    "team": os.environ.get("STRIPE_TEAM_PRICE_ID", ""),
+}
 
 # Provider API endpoints
 PROVIDER_ENDPOINTS = {
@@ -57,6 +83,9 @@ async def startup():
     init_db()
 
 
+# ─── Auth Helpers ───────────────────────────────────────────────────────────
+
+
 def _extract_api_key(auth: Optional[str]) -> Optional[str]:
     if not auth:
         return None
@@ -64,6 +93,29 @@ def _extract_api_key(auth: Optional[str]) -> Optional[str]:
     if len(parts) == 2 and parts[0].lower() == "bearer":
         return parts[1]
     return auth
+
+
+async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
+    """Extract and validate JWT from Authorization header."""
+    if not authorization:
+        raise HTTPException(status_code=401, detail={"error": {"message": "Missing auth token.", "type": "auth_error"}})
+
+    parts = authorization.split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid token format.", "type": "auth_error"}})
+
+    payload = decode_jwt(parts[1])
+    if not payload:
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid or expired token.", "type": "auth_error"}})
+
+    user = get_user_by_id(payload["user_id"])
+    if not user:
+        raise HTTPException(status_code=401, detail={"error": {"message": "User not found.", "type": "auth_error"}})
+
+    return user
+
+
+# ─── Budget Check ───────────────────────────────────────────────────────────
 
 
 def _check_budget(agent: dict) -> tuple[bool, dict]:
@@ -93,6 +145,9 @@ def _check_budget(agent: dict) -> tuple[bool, dict]:
         }
 
     return True, {}
+
+
+# ─── Upstream Request Builders ──────────────────────────────────────────────
 
 
 def _build_upstream_request(agent: dict, body: dict) -> tuple[str, dict, dict]:
@@ -154,7 +209,6 @@ def _build_gemini_request(body: dict, api_key: str, base_url: str) -> tuple[str,
     temperature = body.get("temperature")
     max_tokens = body.get("max_tokens")
 
-    # Extract system message
     system_instruction = None
     contents = []
     for msg in messages:
@@ -184,7 +238,6 @@ def _convert_gemini_response(raw: str) -> dict:
     """Convert Gemini API response to OpenAI chat.completion format."""
     data = json.loads(raw)
 
-    # Extract text content
     content = ""
     candidates = data.get("candidates", [])
     if candidates:
@@ -192,12 +245,10 @@ def _convert_gemini_response(raw: str) -> dict:
             if part.get("text"):
                 content += part["text"]
 
-    # Extract usage metadata
     usage = data.get("usageMetadata", {})
     prompt_tokens = usage.get("promptTokenCount", 0)
     completion_tokens = usage.get("candidatesTokenCount", 0)
 
-    # Extract model from response
     model = data.get("modelVersion", "")
     if not model and candidates:
         model = candidates[0].get("finishReason", "")
@@ -234,9 +285,8 @@ def _convert_gemini_stream_chunk(chunk_str: str) -> str:
     try:
         data = json.loads(chunk_str)
     except json.JSONDecodeError:
-        return chunk_str  # pass through
+        return chunk_str
 
-    # Extract text
     text = ""
     candidates = data.get("candidates", [])
     if candidates:
@@ -248,7 +298,6 @@ def _convert_gemini_stream_chunk(chunk_str: str) -> str:
         delta = {"role": "assistant", "content": text}
         return f'data: {json.dumps({"choices": [{"delta": delta}]})}'
 
-    # Check for finish
     if candidates and candidates[0].get("finishReason"):
         return 'data: {"choices": [{"finish_reason": "stop"}]}\ndata: [DONE]'
 
@@ -286,27 +335,6 @@ def _convert_anthropic_response(raw: str) -> dict:
     }
 
 
-# ─── Webhook Alerts ─────────────────────────────────────────────────────────
-
-
-async def _fire_webhook_alerts(agent: dict, alerts: list[dict]) -> None:
-    """Send webhook notifications for triggered budget alerts."""
-    for alert in alerts:
-        payload = {
-            "agent_id": agent["id"],
-            "agent_name": agent["name"],
-            "alert_type": f"budget_{alert['threshold_pct']}pct",
-            "budget_spent": agent["budget_spent"],
-            "budget_total": agent["budget_total"],
-            "percentage": round((agent["budget_spent"] / agent["budget_total"]) * 100, 1) if agent["budget_total"] > 0 else 0,
-        }
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.post(alert["webhook_url"], json=payload)
-        except Exception:
-            pass
-
-
 # ─── Streaming ──────────────────────────────────────────────────────────────
 
 
@@ -332,7 +360,6 @@ async def _stream_and_track(
 
                 async for chunk in response.aiter_text():
                     if provider == "google":
-                        # Gemini SSE: chunks are JSON objects prefixed with "data: "
                         if chunk.startswith("data: "):
                             json_str = chunk[6:].strip()
                             if json_str:
@@ -341,7 +368,6 @@ async def _stream_and_track(
                                     if not converted.startswith("data: "):
                                         converted = f"data: {converted}"
                                     yield converted + "\n\n"
-                        # Track token counts from final chunk
                         if "usageMetadata" in chunk:
                             try:
                                 parts = chunk.split("data: ")
@@ -353,7 +379,6 @@ async def _stream_and_track(
                             except (json.JSONDecodeError, IndexError):
                                 pass
                     else:
-                        # OpenAI/Anthropic SSE format
                         if chunk.startswith("data: "):
                             data_str = chunk[6:]
                             if data_str.strip() == "[DONE]":
@@ -373,7 +398,6 @@ async def _stream_and_track(
                                 pass
                         yield chunk
 
-                # Track usage after stream completes
                 model = body.get("model", agent["model"])
                 if prompt_tokens > 0 or completion_tokens > 0:
                     cost = calculate_cost(model, provider, prompt_tokens, completion_tokens)
@@ -421,13 +445,11 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
             response_data = response.json()
 
-            # Convert provider-specific format to OpenAI format
             if agent["provider"] == "anthropic":
                 response_data = _convert_anthropic_response(json.dumps(response_data))
             elif agent["provider"] == "google":
                 response_data = _convert_gemini_response(json.dumps(response_data))
 
-            # Track usage
             usage = response_data.get("usage", {})
             pt = usage.get("prompt_tokens", 0)
             ct = usage.get("completion_tokens", 0)
@@ -437,10 +459,9 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 record_spend(agent["id"], model, agent["provider"], pt, ct, cost)
                 agent["budget_spent"] += cost
 
-                # Check webhook alerts
                 triggered = check_budget_alerts(agent)
                 if triggered:
-                    await _fire_webhook_alerts(agent, triggered)
+                    await dispatch_alerts(agent, triggered)
 
                 if agent["budget_total"] > 0 and agent["budget_spent"] >= agent["budget_total"]:
                     set_budget_exceeded(agent["id"])
@@ -491,11 +512,54 @@ async def list_models(authorization: Optional[str] = Header(None)):
     }
 
 
-# ─── Management API ─────────────────────────────────────────────────────────
+# ─── Auth Endpoints (Phase 3) ───────────────────────────────────────────────
+
+
+@app.post("/auth/register")
+async def auth_register(request: Request):
+    body = await request.json()
+    email = body.get("email", "").strip().lower()
+    password = body.get("password", "")
+
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="email and password are required")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+
+    user = create_user(email, password)
+    if not user:
+        raise HTTPException(status_code=409, detail="Email already registered")
+
+    token = create_jwt(user["id"], user["email"])
+    return JSONResponse(content={**user, "token": token}, status_code=201)
+
+
+@app.post("/auth/login")
+async def auth_login(request: Request):
+    body = await request.json()
+    email = body.get("email", "").strip().lower()
+    password = body.get("password", "")
+
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="email and password are required")
+
+    result = authenticate_user(email, password)
+    if not result:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    return JSONResponse(content=result)
+
+
+@app.get("/auth/me")
+async def auth_me(user: dict = Depends(get_current_user)):
+    return JSONResponse(content=user)
+
+
+# ─── Management API (scoped to user) ────────────────────────────────────────
 
 
 @app.post("/api/agents")
-async def api_create_agent(request: Request):
+async def api_create_agent(request: Request, user: dict = Depends(get_current_user)):
     body = await request.json()
     name = body.get("name")
     provider = body.get("provider")
@@ -509,18 +573,22 @@ async def api_create_agent(request: Request):
     if provider not in ("openai", "anthropic", "google"):
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
-    agent = create_agent(name, provider, provider_api_key, model, budget_total, budget_period)
+    allowed, err = check_plan_limits(user, budget_total)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=err)
+
+    agent = create_agent(name, provider, provider_api_key, model, budget_total, budget_period, owner_id=user["id"])
     return JSONResponse(content=agent, status_code=201)
 
 
 @app.get("/api/agents")
-async def api_list_agents():
-    return JSONResponse(content=list_agents())
+async def api_list_agents(user: dict = Depends(get_current_user)):
+    return JSONResponse(content=list_agents(owner_id=user["id"]))
 
 
 @app.get("/api/agents/{agent_id}")
-async def api_get_agent(agent_id: str):
-    agent = get_agent_by_id(agent_id)
+async def api_get_agent(agent_id: str, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     safe = {k: v for k, v in agent.items() if k not in ("api_key_hash", "provider_api_key")}
@@ -528,12 +596,12 @@ async def api_get_agent(agent_id: str):
 
 
 @app.patch("/api/agents/{agent_id}")
-async def api_update_agent(agent_id: str, request: Request):
-    body = await request.json()
-    agent = get_agent_by_id(agent_id)
+async def api_update_agent(agent_id: str, request: Request, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
 
+    body = await request.json()
     conn = get_db()
     updates = []
     params = []
@@ -569,7 +637,10 @@ async def api_update_agent(agent_id: str, request: Request):
 
 
 @app.delete("/api/agents/{agent_id}")
-async def api_delete_agent(agent_id: str):
+async def api_delete_agent(agent_id: str, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
     ok = delete_agent(agent_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Agent not found")
@@ -577,7 +648,10 @@ async def api_delete_agent(agent_id: str):
 
 
 @app.post("/api/agents/{agent_id}/rotate-key")
-async def api_rotate_key(agent_id: str):
+async def api_rotate_key(agent_id: str, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
     result = rotate_agent_key(agent_id)
     if not result:
         raise HTTPException(status_code=404, detail="Agent not found")
@@ -585,8 +659,8 @@ async def api_rotate_key(agent_id: str):
 
 
 @app.get("/api/agents/{agent_id}/usage")
-async def api_get_usage(agent_id: str):
-    agent = get_agent_by_id(agent_id)
+async def api_get_usage(agent_id: str, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     agent = check_and_reset_budget(agent)
@@ -602,19 +676,19 @@ async def api_get_usage(agent_id: str):
 
 
 @app.get("/api/agents/{agent_id}/spend")
-async def api_get_spend(agent_id: str, limit: int = 100):
-    agent = get_agent_by_id(agent_id)
+async def api_get_spend(agent_id: str, limit: int = 100, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     return JSONResponse(content=get_spend_events(agent_id, limit))
 
 
 @app.get("/api/usage/summary")
-async def api_usage_summary():
-    agents = list_agents()
-    daily = get_daily_spend(30)
+async def api_usage_summary(user: dict = Depends(get_current_user)):
+    agents = list_agents(owner_id=user["id"])
+    daily = get_daily_spend(30, owner_id=user["id"])
     return {
-        "total_spend": round(get_total_spend(), 4),
+        "total_spend": round(get_total_spend(owner_id=user["id"]), 4),
         "agents_count": len(agents),
         "active_agents": sum(1 for a in agents if a["status"] == "active"),
         "daily_spend": daily,
@@ -622,27 +696,134 @@ async def api_usage_summary():
 
 
 @app.get("/api/usage/daily")
-async def api_daily_spend(days: int = 30):
-    return JSONResponse(content=get_daily_spend(days))
+async def api_daily_spend(days: int = 30, user: dict = Depends(get_current_user)):
+    return JSONResponse(content=get_daily_spend(days, owner_id=user["id"]))
 
 
 @app.post("/api/agents/{agent_id}/alerts")
-async def api_create_alert(agent_id: str, request: Request):
-    agent = get_agent_by_id(agent_id)
+async def api_create_alert(agent_id: str, request: Request, user: dict = Depends(get_current_user)):
+    agent = get_agent_by_id_and_owner(agent_id, user["id"])
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
 
     body = await request.json()
     threshold_pct = body.get("threshold_pct", 100)
+    channel = body.get("channel", "webhook")
     webhook_url = body.get("webhook_url")
+    channel_config = json.dumps(body.get("channel_config", {})) if "channel_config" in body else "{}"
 
     if threshold_pct not in (50, 80, 100):
         raise HTTPException(status_code=400, detail="threshold_pct must be 50, 80, or 100")
-    if not webhook_url:
-        raise HTTPException(status_code=400, detail="webhook_url is required")
+    if channel not in ("webhook", "email", "slack"):
+        raise HTTPException(status_code=400, detail="channel must be webhook, email, or slack")
+    if channel == "webhook" and not webhook_url:
+        raise HTTPException(status_code=400, detail="webhook_url is required for webhook channel")
 
-    alert = create_alert(agent_id, threshold_pct, webhook_url)
+    alert = create_alert(agent_id, threshold_pct, channel, channel_config, webhook_url)
     return JSONResponse(content=alert, status_code=201)
+
+
+# ─── Stripe Webhook ─────────────────────────────────────────────────────────
+
+
+@app.post("/stripe/webhook")
+async def stripe_webhook(request: Request):
+    if not stripe_lib.api_key:
+        raise HTTPException(status_code=503, detail="Stripe not configured")
+
+    payload = await request.body()
+    sig_header = request.headers.get("stripe-signature", "")
+
+    try:
+        event = stripe_lib.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid payload")
+    except stripe_lib.error.SignatureVerificationError:
+        raise HTTPException(status_code=400, detail="Invalid signature")
+
+    if event["type"] == "checkout.session.completed":
+        session = event["data"]["object"]
+        customer_email = session.get("customer_email")
+        if customer_email:
+            user = get_user_by_email(customer_email)
+            if user:
+                plan = session.metadata.get("plan", "pro")
+                update_user_plan(user["id"], plan)
+                update_stripe_customer(
+                    user["id"],
+                    session.get("customer"),
+                    session.get("subscription"),
+                )
+
+    elif event["type"] == "customer.subscription.updated":
+        sub = event["data"]["object"]
+        customer_id = sub.get("customer")
+        conn = get_db()
+        row = conn.execute(
+            "SELECT id FROM users WHERE stripe_customer_id = ?",
+            (customer_id,),
+        ).fetchone()
+        conn.close()
+        if row:
+            plan = "free"
+            if sub.get("status") == "active":
+                items = sub.get("items", {}).get("data", [])
+                if items:
+                    price_id = items[0].get("price", {}).get("id", "")
+                    if price_id == STRIPE_PRICES.get("team"):
+                        plan = "team"
+                    elif price_id == STRIPE_PRICES.get("pro"):
+                        plan = "pro"
+            update_user_plan(row["id"], plan)
+
+    elif event["type"] == "customer.subscription.deleted":
+        sub = event["data"]["object"]
+        customer_id = sub.get("customer")
+        conn = get_db()
+        row = conn.execute(
+            "SELECT id FROM users WHERE stripe_customer_id = ?",
+            (customer_id,),
+        ).fetchone()
+        conn.close()
+        if row:
+            update_user_plan(row["id"], "free")
+
+    return JSONResponse(content={"received": True})
+
+
+@app.post("/api/checkout")
+async def api_create_checkout(request: Request, user: dict = Depends(get_current_user)):
+    """Create a Stripe Checkout session for upgrading plan."""
+    if not stripe_lib.api_key:
+        raise HTTPException(status_code=503, detail="Stripe not configured")
+
+    body = await request.json()
+    plan = body.get("plan", "pro")
+
+    if plan not in ("pro", "team") or not STRIPE_PRICES.get(plan):
+        raise HTTPException(status_code=400, detail=f"Invalid plan or Stripe not configured for {plan}")
+
+    # Ensure user has a Stripe customer
+    customer_id = None
+    if not user.get("stripe_customer_id"):
+        customer = stripe_lib.Customer.create(email=user["email"])
+        update_stripe_customer(user["id"], customer.id, "")
+        customer_id = customer.id
+    else:
+        customer_id = user["stripe_customer_id"]
+
+    checkout = stripe_lib.Checkout.Session.create(
+        customer=customer_id if user.get("stripe_customer_id") else None,
+        customer_email=user["email"] if not user.get("stripe_customer_id") else None,
+        payment_method_types=["card"],
+        line_items=[{"price": STRIPE_PRICES[plan], "quantity": 1}],
+        mode="subscription",
+        success_url=os.environ.get("APP_URL", "http://localhost:8080") + "/dashboard?status=success",
+        cancel_url=os.environ.get("APP_URL", "http://localhost:8080") + "/dashboard?status=cancelled",
+        metadata={"plan": plan, "user_id": user["id"]},
+    )
+
+    return JSONResponse(content={"url": checkout.url, "session_id": checkout.id})
 
 
 # ─── Dashboard ──────────────────────────────────────────────────────────────
@@ -664,6 +845,6 @@ async def health():
     return {
         "status": "healthy",
         "service": "Agent Firewall",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "dashboard": "/dashboard",
     }

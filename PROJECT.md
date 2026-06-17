@@ -1,7 +1,7 @@
 # Agent Firewall — Project Status
 
-**Last updated:** 2026-06-16
-**Status:** ✅ Phase 2 Complete — All items from the plan done
+**Last updated:** 2026-06-17
+**Status:** ✅ Phase 3 Complete — Multi-tenant, Stripe, email/Slack alerts
 
 ## What It Is
 
@@ -32,6 +32,18 @@ Sits between your agents and LLM providers (OpenAI, Anthropic, Google Gemini), e
 - [x] **Google Gemini provider support** (10 models, streaming, cost calculation)
 - [x] 40 total tests (17 proxy + 17 management + 6 Gemini)
 
+## Phase 3 ✅ — Multi-Tenant, Billing, Alert Channels
+
+- [x] **Dockerfile + docker-compose.yml** (proper multi-stage build)
+- [x] **User accounts** (email/password, bcrypt hashing, JWT auth)
+- [x] **Management API scoped to authenticated user** (owner_id on agents)
+- [x] **Multi-tenant isolation** (users can only see/manipulate their own agents)
+- [x] **Plan enforcement** (Free: 3 agents/$10 cap, Pro: 20 agents, Team: unlimited)
+- [x] **Stripe integration** (checkout sessions, webhook handler, subscription lifecycle)
+- [x] **Email alerts** via Resend API
+- [x] **Slack alerts** via Incoming Webhooks
+- [x] **55 total tests passing** (22 proxy + 20 management + 13 auth)
+
 ## Providers
 
 | Provider | Models Supported | Streaming | Cost Tracking |
@@ -46,15 +58,17 @@ Sits between your agents and LLM providers (OpenAI, Anthropic, Google Gemini), e
 agent-firewall/
 ├── app/
 │   ├── __init__.py
-│   ├── proxy.py       # FastAPI proxy + management API (all 3 providers)
-│   ├── database.py    # SQLite + encryption + alerts + migration
+│   ├── proxy.py       # FastAPI proxy + management API + auth + Stripe
+│   ├── database.py    # SQLite + encryption + JWT + user CRUD + migration
 │   ├── pricing.py     # Model pricing table (40+ models)
+│   ├── alerts.py      # Alert delivery: webhook, email (Resend), Slack
 │   ├── cli.py         # Click CLI
 │   └── static/
 │       └── dashboard.html   # Web dashboard
 ├── tests/
 │   ├── test_proxy.py       # 22 proxy tests (incl. Gemini)
-│   └── test_management.py  # 17 management API tests
+│   ├── test_management.py  # 20 management + multi-tenant tests
+│   └── test_auth.py        # 13 auth tests
 ├── Dockerfile
 ├── docker-compose.yml
 ├── pyproject.toml
@@ -69,11 +83,17 @@ agent-firewall/
 
 | Method | Path | Description |
 |--------|------|-------------|
+| **Auth** |
+| POST | `/auth/register` | Register new account |
+| POST | `/auth/login` | Login, get JWT token |
+| GET | `/auth/me` | Get current user info |
+| **Proxy** |
 | POST | `/v1/chat/completions` | OpenAI-compatible proxy (OpenAI/Anthropic/Gemini) |
 | GET | `/v1/usage` | Agent usage (auth via Bearer token) |
 | GET | `/v1/models` | Model list |
+| **Management** (JWT auth required) |
 | POST | `/api/agents` | Create agent (provider: openai/anthropic/google) |
-| GET | `/api/agents` | List all agents |
+| GET | `/api/agents` | List your agents |
 | GET | `/api/agents/{id}` | Get agent details |
 | PATCH | `/api/agents/{id}` | Update agent (status, budget) |
 | DELETE | `/api/agents/{id}` | Delete agent |
@@ -83,8 +103,20 @@ agent-firewall/
 | GET | `/api/usage/summary` | Overall usage summary |
 | GET | `/api/usage/daily` | Daily spend breakdown |
 | POST | `/api/agents/{id}/alerts` | Create budget alert |
+| **Stripe** |
+| POST | `/api/checkout` | Create Stripe checkout session |
+| POST | `/api/stripe/webhook` | Stripe webhook handler |
+| **Dashboard** |
 | GET | `/dashboard` | Web dashboard |
 | GET | `/` | Health check |
+
+## Pricing Tiers
+
+| Plan | Price | Max Agents | Budget/Agent | Alert Channels |
+|------|-------|-----------|-------------|----------------|
+| Free | $0 | 3 | $10/month | Email (100%) |
+| Pro | $49/mo | 20 | Unlimited | Email + Webhook |
+| Team | $199/mo | Unlimited | Unlimited | Email + Webhook + Slack |
 
 ## Commands
 
@@ -97,19 +129,17 @@ cd ~/Desktop/projects/agent-firewall
 # Start server
 .venv/bin/python -m app.cli server --port 8080
 
-# Create Gemini agent via API
-curl -X POST http://localhost:8080/api/agents -H 'Content-Type: application/json' \
-  -d '{"name":"Gemini Bot","provider":"google","provider_api_key":"AIza-xxx","model":"gemini-2.5-pro","budget_total":10,"budget_period":"monthly"}'
+# Docker
+docker compose up -d
 
 # View dashboard
 open http://localhost:8080/dashboard
 ```
 
-## Next: Phase 3
+## Next: Phase 4
 
-- Stripe billing (Free/Pro/Team tiers)
-- User accounts (email/password + GitHub OAuth)
-- Email + Slack alert channels
-- PostgreSQL migration
-- Multi-tenant support
-
+- [ ] GitHub OAuth login
+- [ ] PostgreSQL migration (for production scale)
+- [ ] SSL/TLS + domain support
+- [ ] Rate limiting per user
+- [ ] Team member management

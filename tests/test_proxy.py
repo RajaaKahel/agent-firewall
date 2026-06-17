@@ -359,13 +359,21 @@ def gemini_agent():
 
 class TestGeminiProvider:
     def test_gemini_agent_creation(self, client):
+        # Register user for auth
+        reg = client.post("/auth/register", json={
+            "email": "gemini-test@example.com",
+            "password": "password123",
+        })
+        token = reg.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
         resp = client.post("/api/agents", json={
             "name": "Gemini Bot",
             "provider": "google",
             "provider_api_key": "AIza-test-123",
             "model": "gemini-2.5-pro",
             "budget_total": 5.0,
-        })
+        }, headers=headers)
         assert resp.status_code == 201
         assert resp.json()["provider"] == "google"
 

@@ -1,16 +1,22 @@
 services:
   agent-firewall:
     build: .
+    container_name: agent-firewall
+    restart: unless-stopped
     ports:
       - "8080:8080"
-    environment:
-      - AGENT_FIREWALL_DB=/data/agent_firewall.db
-      # Set a fixed encryption key so provider keys survive restarts
-      - AGENT_FIREWALL_ENCRYPTION_KEY=${AGENT_FIREWALL_ENCRYPTION_KEY:-}
     volumes:
       - af-data:/data
-    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - AGENT_FIREWALL_DB=/data/agent_firewall.db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   af-data:
-
+    driver: local
